@@ -220,8 +220,7 @@ type StreamingMessage<T> = (usize, usize, thread::Result<T>);
 
 /// A bounded, long-lived ordered worker pool for streaming producers.
 ///
-/// Reservations cover both a job's owned input and its retained result until
-/// the coordinator consumes that result. This is deliberately conservative:
+/// Reservations cover both a job's owned input and its retained result until the coordinator consumes that result. This is deliberately conservative:
 /// codecs can account for temporary worker allocations in the reservation too.
 pub(crate) struct StreamingOrdered<T> {
     pool: ThreadPool, sender: mpsc::Sender<StreamingMessage<T>>, receiver: mpsc::Receiver<StreamingMessage<T>>,

@@ -1,7 +1,5 @@
 use std::hint;
-#[cfg(not(debug_assertions))]
-#[path = "common/benchmark.rs"]
-mod benchmark;
+#[cfg(not(debug_assertions))] #[path = "common/benchmark.rs"] mod benchmark;
 
 use std::{ffi::{c_char, c_uint}, fs, path::{Path, PathBuf}, ptr};
 
@@ -24,8 +22,7 @@ fn corpus_files(extension: &str) -> Vec<PathBuf> {
     files
 }
 
-/// Decode every concatenated stream through the low-level API so the oracle
-/// has the same whole-file semantics as fbz.
+/// Decode every concatenated stream through the low-level API so the oracle has the same whole-file semantics as fbz.
 fn oracle_decompress(input: &[u8]) -> Result<Vec<u8>, i32> {
     if input.is_empty() { return Err(libbz2_rs_sys::BZ_DATA_ERROR_MAGIC); }
     let mut decoded = Vec::new();

@@ -42,8 +42,7 @@ impl BitWriter {
 
     /// Take the whole bytes emitted so far, leaving any partial byte behind.
     ///
-    /// This is what keeps a streaming writer's memory bounded: output can be
-    /// handed off as it is produced instead of accumulating until `finish`.
+    /// This is what keeps a streaming writer's memory bounded: output can be handed off as it is produced instead of accumulating until `finish`.
     pub fn drain(&mut self) -> Vec<u8> { mem::take(&mut self.out) }
 
     /// Append an exact MSB-first bit buffer whose final byte may be padded.

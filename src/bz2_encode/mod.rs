@@ -1,7 +1,6 @@
 //! Parallel bzip2 compression.
 //!
-//! The BWT, MTF/RLE2, and grouped-Huffman implementation is adapted from
-//! crabz2 0.4.0 by John Murray under the MIT license included in this folder.
+//! The BWT, MTF/RLE2, and grouped-Huffman implementation is adapted from crabz2 0.4.0 by John Murray under the MIT license included in this folder.
 
 use rle1::Splitter;
 use std::mem;

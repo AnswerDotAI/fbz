@@ -1,7 +1,5 @@
 use std::hint;
-#[cfg(not(debug_assertions))]
-#[path = "common/benchmark.rs"]
-mod benchmark;
+#[cfg(not(debug_assertions))] #[path = "common/benchmark.rs"] mod benchmark;
 
 use std::io::{Read, Write};
 

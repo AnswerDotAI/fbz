@@ -1,18 +1,13 @@
 //! RLE1 — the first run-length stage, applied to the raw plaintext.
 //!
-//! A run of four identical bytes is followed by a single byte giving the number
-//! of *extra* repeats (0..=255), so the longest run one group can express is
-//! 259 bytes. The decoder resets its run state after consuming that count byte,
-//! which is what lets a block boundary fall between any two groups — the
-//! property the block builder relies on.
+//! A run of four identical bytes is followed by a single byte giving the number of *extra* repeats (0..=255), so the longest run one group can express is 259 bytes. The decoder resets its run state after consuming that count byte, which is what lets a block boundary fall between any two groups — the property the block builder relies on.
 
 use std::vec::Vec;
 
 /// The longest run one group can express: four literals plus 255 extra.
 pub const MAX_RUN: usize = 4 + 255;
 
-/// A maximal run of one byte value, capped at [`MAX_RUN`]. This is the atom the
-/// block builder places: a group is never split across blocks.
+/// A maximal run of one byte value, capped at [`MAX_RUN`]. This is the atom the block builder places: a group is never split across blocks.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct Group { pub byte: u8, pub raw_len: usize }
 
@@ -32,8 +27,7 @@ impl Group {
 
 /// Splits a byte stream into RLE1 groups as it arrives.
 ///
-/// Incremental by design: a run may span any number of calls, so the caller
-/// never has to buffer plaintext just to find run boundaries.
+/// Incremental by design: a run may span any number of calls, so the caller never has to buffer plaintext just to find run boundaries.
 pub struct Splitter { byte: u8, len: usize }
 
 impl Splitter {

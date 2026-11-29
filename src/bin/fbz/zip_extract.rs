@@ -84,8 +84,7 @@ fn parse(data: &[u8], max_output: Option<usize>) -> Result<Report> {
         decoded_len = decoded_len.checked_add(file.size()).ok_or_else(|| invalid("total decoded size overflows u64"))?;
         if let Some(limit) = max_output && decoded_len > limit as u64 { return Err(invalid(format!("decoded output exceeds {limit} bytes"))); }
         let method = file.compression();
-        #[allow(deprecated)]
-        let compression_method = method.to_u16();
+        #[allow(deprecated)] let compression_method = method.to_u16();
         entries.push(Entry { path, compression_method, compressed_size: file.compressed_size(), decoded_size: file.size(), crc: file.crc32(), method,
             data_start, data_end, mode: file.unix_mode(), modified: modified_time(&file), kind });
     }

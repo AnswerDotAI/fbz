@@ -1,5 +1,4 @@
-#[allow(dead_code, unused_imports)]
-mod common;
+#[allow(dead_code, unused_imports)] mod common;
 mod support;
 
 use std::{fs, path::{Path, PathBuf}, process::{Command, Stdio}};

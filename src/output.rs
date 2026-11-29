@@ -3,8 +3,7 @@ use std::{cmp, io::{self, Read, Write}, sync::{Arc, atomic::{AtomicBool, Orderin
 
 /// Receives decoded bytes and can take ownership of decoder chunks.
 ///
-/// Implementations that cannot use ownership only need to implement
-/// `write_borrowed`. The default `write_owned_from` forwards the suffix.
+/// Implementations that cannot use ownership only need to implement `write_borrowed`. The default `write_owned_from` forwards the suffix.
 pub trait OutputSink {
     fn write_borrowed(&mut self, bytes: &[u8]) -> io::Result<()>;
 

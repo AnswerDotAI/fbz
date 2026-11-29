@@ -15,8 +15,7 @@ ScanResult = namedtuple("ScanResult", "streams blocks stream_ends")
 def scan(data: bytes) -> ScanResult:
     """Find candidate stream headers and bit-level block markers in *data*.
 
-    This is a structural scan rather than full validation. Marker patterns after
-    the first header remain candidates until a decoder validates the stream.
+    This is a structural scan rather than full validation. Marker patterns after the first header remain candidates until a decoder validates the stream.
     """
     streams, blocks, stream_ends = _scan(data)
     streams = [StreamHeaderCandidate(*item) for item in streams]

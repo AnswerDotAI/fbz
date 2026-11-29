@@ -80,10 +80,8 @@ pub fn measure(command: &mut Command) -> io::Result<ProcessMetrics> {
     let usage = unsafe { usage.assume_init() };
     let wall = started.elapsed();
     let duration = |value: libc::timeval| Duration::new(value.tv_sec as u64, (value.tv_usec as u32) * 1_000);
-    #[cfg(target_os = "macos")]
-    let peak_rss_bytes = usage.ru_maxrss as u64;
-    #[cfg(not(target_os = "macos"))]
-    let peak_rss_bytes = (usage.ru_maxrss as u64).saturating_mul(1024);
+    #[cfg(target_os = "macos")] let peak_rss_bytes = usage.ru_maxrss as u64;
+    #[cfg(not(target_os = "macos"))] let peak_rss_bytes = (usage.ru_maxrss as u64).saturating_mul(1024);
     sampler.stop.store(true, std::sync::atomic::Ordering::Relaxed);
     let peak_phys_footprint_bytes = sampler.worker.join().unwrap_or(None);
     Ok(ProcessMetrics { status: ExitStatus::from_raw(status), wall, user: duration(usage.ru_utime), system: duration(usage.ru_stime), peak_rss_bytes,

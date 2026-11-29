@@ -1,11 +1,8 @@
-//! Move-to-front plus RLE2 — the stage that turns the BWT output into the
-//! symbol alphabet the Huffman coder sees.
+//! Move-to-front plus RLE2 — the stage that turns the BWT output into the symbol alphabet the Huffman coder sees.
 //!
 //! Symbol space, matching the decoder exactly:
 //!
-//! * `0` = RUNA, `1` = RUNB — a bijective base-2 encoding of a run of MTF
-//!   index zero, least significant digit first, RUNA worth `1 << k` and RUNB
-//!   worth `2 << k`.
+//! * `0` = RUNA, `1` = RUNB — a bijective base-2 encoding of a run of MTF index zero, least significant digit first, RUNA worth `1 << k` and RUNB worth `2 << k`.
 //! * `2 ..= n_in_use` — MTF index `sym - 1`, i.e. indices 1 and up.
 //! * `n_in_use + 1` = EOB.
 

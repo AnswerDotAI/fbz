@@ -24,9 +24,7 @@ pub struct EndCandidate { pub bit_offset: u64, pub expected_stream_crc: u32 }
 
 /// Candidate stream headers and bit-level block markers found in a bzip2 input.
 ///
-/// This is an intentionally cheap structural scan, not full validation: marker
-/// bit patterns can occur in compressed payloads, so entries after the first
-/// stream header are candidates until a decoder validates the chain.
+/// This is an intentionally cheap structural scan, not full validation: marker bit patterns can occur in compressed payloads, so entries after the first stream header are candidates until a decoder validates the chain.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct ScanResult { pub streams: Vec<StreamHeaderCandidate>, pub blocks: Vec<BlockCandidate>, pub stream_ends: Vec<EndCandidate> }
 

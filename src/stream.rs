@@ -6,8 +6,7 @@ use crate::{DecodeOptions, DecodeProgress, Error, OutputSink, Result, WriterSink
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub enum DecodeFormat {
     /// Detect the format from magic, falling back to the filename for path inputs.
-    #[default]
-    Auto,
+    #[default] Auto,
     Bzip2,
     Gzip,
     Lz4,

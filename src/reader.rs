@@ -16,18 +16,13 @@ enum State { Reading, Eof, Failed(StoredError) }
 
 /// A streaming, parallel bzip2, gzip, or LZ4 decoder for file-backed streams.
 ///
-/// Successful EOF means the complete stream and its checksums were validated.
-/// A corrupt trailer can therefore produce decoded bytes before a later call to
-/// `read` returns an error. Dropping before EOF cancels decoding without
-/// completing validation.
+/// Successful EOF means the complete stream and its checksums were validated. A corrupt trailer can therefore produce decoded bytes before a later call to `read` returns an error. Dropping before EOF cancels decoding without completing validation.
 pub struct Reader { pipe: Option<PipeReader>, result: Option<Receiver<Result<()>>>, worker: Option<JoinHandle<()>>, state: State }
 
 impl Reader {
     /// Open a bzip2, gzip, or LZ4 file and start its decoder coordinator.
     ///
-    /// This opens and memory-maps only the compressed source. Format and option
-    /// errors are returned here; compressed-data errors are returned later by
-    /// `Read::read` as the stream is consumed.
+    /// This opens and memory-maps only the compressed source. Format and option errors are returned here; compressed-data errors are returned later by `Read::read` as the stream is consumed.
     pub fn open(path: impl AsRef<Path>, options: DecodeOptions) -> Result<Self> {
         let options = options.validate()?;
         let path = path.as_ref();

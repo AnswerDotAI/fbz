@@ -11,20 +11,15 @@ fn invalid(message: impl Into<String>) -> Error { Error::InvalidConfiguration(me
 #[command(next_help_heading = "Archive selection")]
 pub(super) struct Filters {
     /// Respect .gitignore, .ignore, and .rgignore rules; hidden files remain included.
-    #[arg(short = 'i', long)]
-    ignore: bool,
+    #[arg(short = 'i', long)] ignore: bool,
     /// Exclude matching names or root-relative paths, pruning directory subtrees; repeatable.
-    #[arg(short = 'E', long, value_name = "GLOB")]
-    exclude: Vec<String>,
+    #[arg(short = 'E', long, value_name = "GLOB")] exclude: Vec<String>,
     /// Include matching names or root-relative paths; repeatable. Excludes always win.
-    #[arg(long, value_name = "GLOB")]
-    include: Vec<String>,
+    #[arg(long, value_name = "GLOB")] include: Vec<String>,
     /// Select extensions (e.g. py); repeatable. Must also match any --include filter.
-    #[arg(short = 'e', long, value_name = "EXT")]
-    extension: Vec<String>,
+    #[arg(short = 'e', long, value_name = "EXT")] extension: Vec<String>,
     /// Print selected archive entry names and a summary without writing an archive.
-    #[arg(short = 'n', long)]
-    pub dry_run: bool,
+    #[arg(short = 'n', long)] pub dry_run: bool,
 }
 
 impl Filters {

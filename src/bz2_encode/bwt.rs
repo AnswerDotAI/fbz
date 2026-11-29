@@ -1,14 +1,7 @@
 //! Burrows–Wheeler transform via a from-scratch SA-IS suffix array.
 //!
-//! bzip2 sorts the *rotations* of the block, not sentinel-terminated suffixes.
-//! We get rotation order out of a suffix sorter by running SA-IS over the
-//! doubled block `block ‖ block` and keeping the suffixes that start below `n`:
-//! the first `n` characters of such a suffix are exactly the corresponding
-//! rotation, so suffix order and rotation order agree wherever the rotations
-//! differ. Where two rotations are *equal* the doubled-string order is decided
-//! by the trailing remainder, but equal rotations necessarily share the same
-//! preceding byte, so the last column — and therefore the transform — is
-//! unaffected.
+//! bzip2 sorts the *rotations* of the block, not sentinel-terminated suffixes. We get rotation order out of a suffix sorter by running SA-IS over the doubled block `block ‖ block` and keeping the suffixes that start below `n`:
+//! the first `n` characters of such a suffix are exactly the corresponding rotation, so suffix order and rotation order agree wherever the rotations differ. Where two rotations are *equal* the doubled-string order is decided by the trailing remainder, but equal rotations necessarily share the same preceding byte, so the last column — and therefore the transform — is unaffected.
 
 use core::cmp::Ordering;
 use std::vec;
@@ -19,8 +12,7 @@ const EMPTY: u32 = u32::MAX;
 
 /// Burrows–Wheeler transform of `block`.
 ///
-/// Returns the last column of the sorted rotation matrix and the row index of
-/// the unrotated block (bzip2's `origPtr`). `block` must not be empty.
+/// Returns the last column of the sorted rotation matrix and the row index of the unrotated block (bzip2's `origPtr`). `block` must not be empty.
 pub fn transform(block: &[u8]) -> (Vec<u8>, usize) {
     let n = block.len();
     assert!(n > 0, "BWT of an empty block");
@@ -47,8 +39,7 @@ pub fn transform(block: &[u8]) -> (Vec<u8>, usize) {
     (last, orig_ptr)
 }
 
-/// Suffix array of `s` by SA-IS. `s` must end with a unique smallest value `0`,
-/// and every value must be below `k`.
+/// Suffix array of `s` by SA-IS. `s` must end with a unique smallest value `0`, and every value must be below `k`.
 fn sais(s: &[u32], k: usize) -> Vec<u32> {
     let n = s.len();
     let mut sa = vec![EMPTY; n];
@@ -185,8 +176,7 @@ fn induce(s: &[u32], sa: &mut [u32], types: &[bool], counts: &[u32]) {
     }
 }
 
-/// Compare the LMS substrings starting at `p` and `q` (each runs to and
-/// including the next LMS position).
+/// Compare the LMS substrings starting at `p` and `q` (each runs to and including the next LMS position).
 fn lms_substr_eq(s: &[u32], types: &[bool], p: usize, q: usize) -> bool {
     let n = s.len();
     if p == n - 1 || q == n - 1 { return p == q; }

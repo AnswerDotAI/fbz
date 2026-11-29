@@ -3,16 +3,11 @@ use fs::File;
 use io::ErrorKind;
 use lz4::BlockMode;
 use std::env;
-#[path = "fbz/archive_create.rs"]
-mod archive_create;
-#[path = "fbz/archive_extract.rs"]
-mod archive_extract;
-#[path = "fbz/tar_create.rs"]
-mod tar_create;
-#[path = "fbz/tar_extract.rs"]
-mod tar_extract;
-#[path = "fbz/zip_extract.rs"]
-mod zip_extract;
+#[path = "fbz/archive_create.rs"] mod archive_create;
+#[path = "fbz/archive_extract.rs"] mod archive_extract;
+#[path = "fbz/tar_create.rs"] mod tar_create;
+#[path = "fbz/tar_extract.rs"] mod tar_extract;
+#[path = "fbz/zip_extract.rs"] mod zip_extract;
 
 use std::{fs, io::{self, IsTerminal, Read, Write}, path::{Path, PathBuf}, process::ExitCode, time::{Duration, Instant}};
 
@@ -45,130 +40,98 @@ struct Cli { #[command(flatten)] common: Common, #[command(subcommand)] command:
 #[derive(Args)]
 struct Common {
     /// Compression or decompression workers; 0 selects automatically.
-    #[arg(short = 'P', long, default_value_t = 0, global = true)]
-    threads: usize,
+    #[arg(short = 'P', long, default_value_t = 0, global = true)] threads: usize,
     /// Maximum in-flight codec memory budget; accepts binary size suffixes.
-    #[arg(long, default_value = "1G", value_parser = parse_size, global = true)]
-    memory_limit: usize,
+    #[arg(long, default_value = "1G", value_parser = parse_size, global = true)] memory_limit: usize,
     /// Suppress progress, skip notices, and the dry-run summary.
-    #[arg(short, long, global = true)]
-    quiet: bool,
+    #[arg(short, long, global = true)] quiet: bool,
 }
 
 #[derive(Subcommand)]
 enum Command {
     /// Compress files or create a tar/ZIP archive.
     /// Output (-o), format, level (-l), filters (-i/-E/-e), dry-run (-n)
-    #[command(visible_alias = "c", verbatim_doc_comment)]
-    Compress(CompressArgs),
+    #[command(visible_alias = "c", verbatim_doc_comment)] Compress(CompressArgs),
     /// Decompress files or extract archives; also the default for bare paths.
     /// Output (-o/-C), extraction (-x), overwrite, removal, size limit
-    #[command(visible_alias = "d", verbatim_doc_comment)]
-    Decompress(DecompressArgs),
+    #[command(visible_alias = "d", verbatim_doc_comment)] Decompress(DecompressArgs),
     /// Validate and list codec structure or ZIP entries.
     /// JSON (--json), size limit (--max-output)
-    #[command(visible_alias = "l", verbatim_doc_comment)]
-    List(ListArgs),
+    #[command(visible_alias = "l", verbatim_doc_comment)] List(ListArgs),
     /// Fully decode and validate checksums without writing output.
     /// Size limit (--max-output)
-    #[command(verbatim_doc_comment)]
-    Test(TestArgs),
+    #[command(verbatim_doc_comment)] Test(TestArgs),
     /// Build validated, source-bound .fbz2i indexes for bzip2 inputs.
     /// Output (-o), overwrite, skip existing, size limit
-    #[command(verbatim_doc_comment)]
-    Index(IndexArgs),
+    #[command(verbatim_doc_comment)] Index(IndexArgs),
 }
 
 #[derive(Args)]
 struct WriteArgs {
     /// Write to PATH or stdout (-).
-    #[arg(short, long)]
-    output: Option<PathBuf>,
+    #[arg(short, long)] output: Option<PathBuf>,
     /// Replace existing output files or archive entries.
-    #[arg(short, long, conflicts_with = "skip_existing")]
-    force: bool,
+    #[arg(short, long, conflicts_with = "skip_existing")] force: bool,
     /// Skip existing output files; unavailable during extraction.
-    #[arg(long)]
-    skip_existing: bool,
+    #[arg(long)] skip_existing: bool,
 }
 
 #[derive(Args)]
 struct CompressArgs {
     /// Input files, or - for a standalone byte stream.
-    #[arg(required = true, num_args = 1..)]
-    inputs: Vec<String>,
-    #[command(flatten)]
-    write: WriteArgs,
+    #[arg(required = true, num_args = 1..)] inputs: Vec<String>,
+    #[command(flatten)] write: WriteArgs,
     /// Compression format; inferred from -o when possible.
-    #[arg(long, value_enum)]
-    format: Option<CompressionFormat>,
+    #[arg(long, value_enum)] format: Option<CompressionFormat>,
     /// Compression level from 1 (fastest) through 9 (smallest); format-specific default.
-    #[arg(short = 'l', long)]
-    level: Option<u8>,
+    #[arg(short = 'l', long)] level: Option<u8>,
     /// Put generated files in DIRECTORY.
-    #[arg(short = 'C', long = "output-dir", conflicts_with = "output")]
-    output_dir: Option<PathBuf>,
+    #[arg(short = 'C', long = "output-dir", conflicts_with = "output")] output_dir: Option<PathBuf>,
     /// Remove inputs after successful standalone compression; not archive creation.
-    #[arg(long = "rm")]
-    remove_input: bool,
-    #[command(flatten)]
-    filters: archive_create::Filters,
+    #[arg(long = "rm")] remove_input: bool,
+    #[command(flatten)] filters: archive_create::Filters,
 }
 
 #[derive(Args)]
 struct DecompressArgs {
     /// Input files, or - for stdin.
-    #[arg(required = true, num_args = 1..)]
-    inputs: Vec<String>,
-    #[command(flatten)]
-    write: WriteArgs,
+    #[arg(required = true, num_args = 1..)] inputs: Vec<String>,
+    #[command(flatten)] write: WriteArgs,
     /// Put generated files or extracted archive entries in DIRECTORY.
-    #[arg(short = 'C', long = "output-dir", conflicts_with = "output")]
-    output_dir: Option<PathBuf>,
+    #[arg(short = 'C', long = "output-dir", conflicts_with = "output")] output_dir: Option<PathBuf>,
     /// Force tar or ZIP extraction for stdin or an unusual filename.
-    #[arg(short = 'x', long, conflicts_with_all = ["output", "skip_existing"])]
-    extract: bool,
+    #[arg(short = 'x', long, conflicts_with_all = ["output", "skip_existing"])] extract: bool,
     /// Remove inputs after successful decoding or extraction.
-    #[arg(long = "rm")]
-    remove_input: bool,
+    #[arg(long = "rm")] remove_input: bool,
     /// Maximum decoded bytes per input; accepts binary size suffixes.
-    #[arg(long, value_parser = parse_size)]
-    max_output: Option<usize>,
+    #[arg(long, value_parser = parse_size)] max_output: Option<usize>,
 }
 
 #[derive(Args)]
 struct ListArgs {
     /// Input files to validate and list.
-    #[arg(required = true, num_args = 1..)]
-    inputs: Vec<String>,
+    #[arg(required = true, num_args = 1..)] inputs: Vec<String>,
     /// Emit the validated layout as JSON.
-    #[arg(long)]
-    json: bool,
+    #[arg(long)] json: bool,
     /// Maximum decoded bytes per input; accepts binary size suffixes.
-    #[arg(long, value_parser = parse_size)]
-    max_output: Option<usize>,
+    #[arg(long, value_parser = parse_size)] max_output: Option<usize>,
 }
 
 #[derive(Args)]
 struct TestArgs {
     /// Input files, or - for stdin.
-    #[arg(required = true, num_args = 1..)]
-    inputs: Vec<String>,
+    #[arg(required = true, num_args = 1..)] inputs: Vec<String>,
     /// Maximum decoded bytes per input; accepts binary size suffixes.
-    #[arg(long, value_parser = parse_size)]
-    max_output: Option<usize>,
+    #[arg(long, value_parser = parse_size)] max_output: Option<usize>,
 }
 
 #[derive(Args)]
 struct IndexArgs {
     /// Bzip2 input files.
-    #[arg(required = true, num_args = 1..)]
-    inputs: Vec<String>,
-    #[command(flatten)]
-    write: WriteArgs,
+    #[arg(required = true, num_args = 1..)] inputs: Vec<String>,
+    #[command(flatten)] write: WriteArgs,
     /// Maximum decoded bytes per input; accepts binary size suffixes.
-    #[arg(long, value_parser = parse_size)]
-    max_output: Option<usize>,
+    #[arg(long, value_parser = parse_size)] max_output: Option<usize>,
 }
 
 // Find the first positional without mistaking an option value for a command.

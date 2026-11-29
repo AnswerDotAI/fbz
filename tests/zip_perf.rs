@@ -1,7 +1,6 @@
 use std::env;
 use std::path::Path;
-#[allow(dead_code, unused_imports)]
-mod common;
+#[allow(dead_code, unused_imports)] mod common;
 mod support;
 
 use std::{fs, path::PathBuf, process::Command, time::{Duration, Instant}};

@@ -2,17 +2,9 @@
 //!
 //! ## Code-length cap
 //!
-//! The decoder in `lib.rs` reads code lengths as a delta walk and rejects any
-//! value outside `1..=20` (`invalid bzip2 Huffman delta length`), while its
-//! table builder tolerates up to `MAX_CODE_LEN` = 23. So 20 is the hard ceiling
-//! that our own decoder — and the format's delta encoding — will accept.
+//! The decoder in `lib.rs` reads code lengths as a delta walk and rejects any value outside `1..=20` (`invalid bzip2 Huffman delta length`), while its table builder tolerates up to `MAX_CODE_LEN` = 23. So 20 is the hard ceiling that our own decoder — and the format's delta encoding — will accept.
 //!
-//! We cap at 17 rather than 20 because that is what libbz2's encoder emits, and
-//! staying inside the reference encoder's window keeps us safely interoperable
-//! with third-party decoders that assume the narrower range. 17 bits is far
-//! past the point where the length limit costs anything measurable: the
-//! alphabet is at most 258 symbols, so an unconstrained Huffman code only
-//! reaches 17 bits on extremely skewed distributions.
+//! We cap at 17 rather than 20 because that is what libbz2's encoder emits, and staying inside the reference encoder's window keeps us safely interoperable with third-party decoders that assume the narrower range. 17 bits is far past the point where the length limit costs anything measurable: the alphabet is at most 258 symbols, so an unconstrained Huffman code only reaches 17 bits on extremely skewed distributions.
 
 use std::vec;
 use std::vec::Vec;
@@ -22,8 +14,7 @@ use super::bitwriter::BitWriter;
 /// Longest code we will emit. See the module note — the decoder accepts 20.
 pub const MAX_CODE_LEN: u8 = 17;
 
-/// The decoder's delta reader rejects any length outside `1..=20`, so our cap
-/// has to stay inside that window. Enforced at compile time.
+/// The decoder's delta reader rejects any length outside `1..=20`, so our cap has to stay inside that window. Enforced at compile time.
 const _: () = assert!(MAX_CODE_LEN >= 1 && MAX_CODE_LEN <= 20);
 
 /// Symbols per selector group.
@@ -101,8 +92,7 @@ fn assign_selectors(syms: &[u16], lens: &[Vec<u8>]) -> Vec<u8> {
     selectors
 }
 
-/// Seed the tables by splitting the alphabet into runs of roughly equal total
-/// frequency — libbz2's starting point, which the refinement passes then move.
+/// Seed the tables by splitting the alphabet into runs of roughly equal total frequency — libbz2's starting point, which the refinement passes then move.
 fn initial_lengths(syms: &[u16], alpha_size: usize, n_groups: usize) -> Vec<Vec<u8>> {
     let mut freq = vec![0u32; alpha_size];
     for &s in syms { freq[s as usize] += 1; }
@@ -137,8 +127,7 @@ fn initial_lengths(syms: &[u16], alpha_size: usize, n_groups: usize) -> Vec<Vec<
 
 /// Length-limited optimal prefix code lengths by package-merge.
 ///
-/// Every weight must be at least 1, so every symbol gets a code. `limit` must
-/// satisfy `2^limit >= weights.len()`.
+/// Every weight must be at least 1, so every symbol gets a code. `limit` must satisfy `2^limit >= weights.len()`.
 pub fn package_merge(weights: &[u64], limit: u8) -> Vec<u8> {
     let m = weights.len();
     assert!(m >= 2, "package-merge needs at least two symbols");
@@ -210,9 +199,7 @@ pub fn package_merge(weights: &[u64], limit: u8) -> Vec<u8> {
     lens
 }
 
-/// Canonical code assignment, matching the decoder's `limit`/`base`/`perm`
-/// construction: codes are handed out in ascending length, and within a length
-/// in ascending symbol order.
+/// Canonical code assignment, matching the decoder's `limit`/`base`/`perm` construction: codes are handed out in ascending length, and within a length in ascending symbol order.
 pub fn canonical_codes(lens: &[u8]) -> Vec<u32> {
     let min = *lens.iter().min().unwrap();
     let max = *lens.iter().max().unwrap();
@@ -230,8 +217,7 @@ pub fn canonical_codes(lens: &[u8]) -> Vec<u32> {
     codes
 }
 
-/// Emit the selector list, move-to-front coded over the table indices and then
-/// written in unary.
+/// Emit the selector list, move-to-front coded over the table indices and then written in unary.
 pub fn write_selectors(w: &mut BitWriter, selectors: &[u8], n_groups: usize) {
     let mut pos: Vec<u8> = (0..n_groups as u8).collect();
     for &sel in selectors {

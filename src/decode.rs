@@ -51,8 +51,7 @@ pub fn decompress(data: &[u8], options: DecodeOptions) -> Result<Vec<u8>> {
     Ok(output)
 }
 
-/// Decode to a streaming output. A one-thread request uses the same pure-Rust
-/// block codec without the indexing/speculation overhead.
+/// Decode to a streaming output. A one-thread request uses the same pure-Rust block codec without the indexing/speculation overhead.
 pub fn decompress_to_writer(data: &[u8], output: &mut impl Write, options: DecodeOptions) -> Result<()> {
     decompress_to_writer_with_progress(data, output, options, |_| {})
 }
