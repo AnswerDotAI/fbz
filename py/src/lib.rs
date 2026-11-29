@@ -6,7 +6,7 @@ use std::{io::{Read, Seek, SeekFrom}, sync::Mutex};
 
 use pyo3::{buffer::PyBuffer, create_exception, exceptions::{PyOSError, PyTypeError, PyValueError}, prelude::*, types::PyBytes};
 
-create_exception!(fbz, BadCompressedFile, PyOSError);
+create_exception!(fbz, BadCompressedFile, PyOSError, "Raised when compressed input or stream checksum validation fails.");
 
 fn decode_format(format: Option<&str>) -> PyResult<DecodeFormat> {
     match format {
@@ -44,6 +44,7 @@ fn py_scan(data: &[u8]) -> PyResult<(Vec<(u64, u8)>, Vec<(u64, u32, bool, u32)>,
     Ok((streams, blocks, stream_ends))
 }
 
+/// Compute the bzip2 CRC-32 checksum for `data`.
 #[pyfunction(name = "bz2_crc32")]
 fn py_bz2_crc32(data: &[u8]) -> u32 { fbz::bz2_crc32(data) }
 
