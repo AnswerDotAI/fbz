@@ -127,9 +127,9 @@ fbz c -ni project -o source.zip -E .git
 
 Globs without `/` match names at any depth. Globs containing `/` match paths relative to each input directory. `*` matches within a path component; `**` spans directories. Excluding a directory prunes its entire subtree, while includes never block traversal to matching descendants. Matching is case-sensitive. Quote globs to prevent shell expansion.
 
-Symlinks are stored as links, including dangling and explicitly named links. Selected entries retain their required parent directories. With no positive filters, empty directories are kept. Special entries such as sockets, FIFOs, and devices are rejected rather than silently omitted. The output archive itself is excluded if it is inside an input directory. No matches is an error rather than an empty archive.
+Symlinks are stored as links, including dangling and explicitly named links. Selected entries retain their required parent directories. With no positive filters, empty directories are kept. Pass `.` or `--strip-root` to archive directory contents without a leading wrapper directory. Special entries such as sockets, FIFOs, and devices are rejected by default, and no matches for positive filters is an error. Pass `--skip-unreadable` to skip unreadable files and directories and special entries, emitting an empty archive when nothing readable remains. The output archive itself is excluded if it is inside an input directory.
 
-`-n/--dry-run` prints the selected archive entry names to stdout and an entry-count summary to stderr, without creating or changing the archive or output directory. `--quiet` suppresses the summary. These five options apply only to tar/ZIP creation; other modes reject them.
+`-n/--dry-run` prints the selected archive entry names to stdout and an entry-count summary to stderr, without creating or changing the archive or output directory. `--quiet` suppresses the summary and skip notices. These archive selection options apply only to tar/ZIP creation; other modes reject them.
 
 ### Multiple inputs and inspection
 

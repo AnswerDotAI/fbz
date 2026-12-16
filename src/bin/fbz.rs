@@ -246,9 +246,10 @@ fn run_compress(cli: &CompressArgs, common: &Common) -> Result<()> {
 }
 
 fn archive_output(cli: &CompressArgs, format: CompressionFormat) -> Result<PathBuf> {
-    cli.write.output.clone()
-        .or_else(|| (cli.inputs.len() == 1 && cli.inputs[0] != "-").then(|| compressed_output(Path::new(&cli.inputs[0]), format, cli.output_dir.as_deref())))
-        .ok_or_else(|| invalid("archive compression with multiple inputs requires --output"))
+    cli.write.output.clone().or_else(|| {
+        (cli.inputs.len() == 1 && cli.inputs[0] != "-" && Path::new(&cli.inputs[0]).file_name().is_some())
+            .then(|| compressed_output(Path::new(&cli.inputs[0]), format, cli.output_dir.as_deref()))
+    }).ok_or_else(|| invalid("archive compression requires --output for multiple inputs or '.'"))
 }
 
 fn write_archive_output(cli: &CompressArgs, output: &Path, quiet: bool, write: impl FnOnce(&mut dyn Write) -> Result<()>) -> Result<()> {
@@ -259,14 +260,12 @@ fn write_archive_output(cli: &CompressArgs, output: &Path, quiet: bool, write: i
 
 fn compress_archive(cli: &CompressArgs, format: CompressionFormat, options: EncodeOptions, quiet: bool) -> Result<()> {
     let output = archive_output(cli, format)?;
-    let inputs = archive_create::select(&cli.inputs, &cli.filters, &output)?;
+    let inputs = archive_create::select(&cli.inputs, &cli.filters, &output, quiet)?;
     if cli.filters.dry_run { return archive_create::preview(&inputs, &output, quiet); }
     if let Some(directory) = &cli.output_dir { fs::create_dir_all(directory)?; }
     write_archive_output(cli, &output, quiet, |writer| match format {
-        CompressionFormat::TarBzip2 => tar_create::pack_bzip2(&inputs, writer, options).map(|_| ()),
-        CompressionFormat::TarGzip => tar_create::pack_gzip(&inputs, writer, options).map(|_| ()),
-        CompressionFormat::TarLz4 => tar_create::pack_lz4(&inputs, writer, options).map(|_| ()),
-        CompressionFormat::Zip => fbz::zip::create_to_writer(&inputs, writer, options).map(|_| ()), _ => unreachable!()
+        CompressionFormat::Zip => fbz::zip::create_to_writer(&inputs, writer, options).map(|_| ()),
+        _ => tar_create::pack(format, &inputs, writer, options, cli.filters.skip_unreadable, quiet),
     })
 }
 

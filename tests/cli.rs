@@ -67,15 +67,18 @@ fn tar_bytes(entries: &[(&str, &[u8])]) -> Vec<u8> {
 
 fn write_tgz(path: &Path, entries: &[(&str, &[u8])]) { write_gzip(path, &tar_bytes(entries)); }
 
+fn tar_names(bytes: &[u8]) -> Vec<String> {
+    let tar = fbz::decompress(bytes, Default::default()).unwrap();
+    let mut names: Vec<_> = tar::Archive::new(tar.as_slice()).entries().unwrap()
+        .map(|entry| entry.unwrap().path().unwrap().display().to_string().trim_end_matches('/').to_owned()).collect();
+    names.sort();
+    names
+}
+
 fn archive_names(path: &Path) -> Vec<String> {
     let bytes = fs::read(path).unwrap();
-    let mut names: Vec<_> = if path.extension().unwrap() == "zip" {
-        ZipArchive::new(Cursor::new(bytes)).unwrap().file_names().map(|name| name.trim_end_matches('/').to_owned()).collect()
-    } else {
-        let tar = fbz::decompress(&bytes, Default::default()).unwrap();
-        tar::Archive::new(tar.as_slice()).entries().unwrap().map(|entry| entry.unwrap().path().unwrap().display().to_string().trim_end_matches('/').to_owned())
-            .collect()
-    };
+    if path.extension().unwrap() != "zip" { return tar_names(&bytes); }
+    let mut names: Vec<_> = ZipArchive::new(Cursor::new(bytes)).unwrap().file_names().map(|name| name.trim_end_matches('/').to_owned()).collect();
     names.sort();
     names
 }
@@ -129,12 +132,13 @@ fn archive_selection_and_preview_share_filters_across_formats() {
 fn archive_selection_rejects_invalid_uses_and_dry_run_creates_nothing() {
     let directory = tempfile::tempdir().unwrap();
     fs::write(directory.path().join("file.py"), "data").unwrap();
-    for flags in [vec!["--ignore"], vec!["-E", "*.py"], vec!["--include", "*.py"], vec!["-e", "py"], vec!["-n"]] {
-        for mode in [vec!["d"], vec!["c", "-o", "out.gz"]] {
-            let output = binary().current_dir(directory.path()).args(&mode).arg("file.py").args(&flags).output().unwrap();
-            assert_eq!(output.status.code(), Some(2));
+    for flags in
+        [vec!["--ignore"], vec!["-E", "*.py"], vec!["--include", "*.py"], vec!["-e", "py"], vec!["-n"], vec!["--strip-root"], vec!["--skip-unreadable"]] {
+            for mode in [vec!["d"], vec!["c", "-o", "out.gz"]] {
+                let output = binary().current_dir(directory.path()).args(&mode).arg("file.py").args(&flags).output().unwrap();
+                assert_eq!(output.status.code(), Some(2));
+            }
         }
-    }
     for glob in ["[", "*.rs"] {
         let output = binary().current_dir(directory.path()).args(["c", "file.py", "-o", "out.zip", "--include", glob]).output().unwrap();
         assert!(!output.status.success());
@@ -178,6 +182,52 @@ fn archive_selection_rejects_special_entries_instead_of_omitting_them() {
         assert!(String::from_utf8_lossy(&output.stderr).contains("unsupported filesystem entry"));
         assert!(!directory.path().join(archive).exists());
     }
+}
+
+#[test]
+#[cfg(unix)]
+fn archive_strip_root_and_skip_unreadable_stream_cleanly() {
+    use std::os::unix::fs::PermissionsExt;
+    let non_root = unsafe { libc::geteuid() } != 0;
+    let directory = tempfile::tempdir().unwrap();
+    let (root, empty) = (directory.path().join("vid"), directory.path().join("empty"));
+    for d in [".solveit", "shared", "home/u1/.ssh", "home/u1/private"] { fs::create_dir_all(root.join(d)).unwrap(); }
+    fs::create_dir_all(&empty).unwrap();
+    for (p, body) in [(".solveit/x", "x"), ("shared/ok.txt", "ok"), ("home/u1/notes.md", "hi"), ("home/u1/.ssh/id", "key"), ("home/u1/private/x", "s")] {
+        fs::write(root.join(p), body).unwrap();
+    }
+    std::os::unix::fs::symlink("notes.md", root.join("home/u1/link")).unwrap();
+    std::os::unix::fs::symlink("missing", root.join("home/u1/broken")).unwrap();
+    let _sock = std::os::unix::net::UnixListener::bind(root.join("shared/live.sock")).unwrap();
+    let (sfile, sdir) = (root.join("home/u1/.ssh/id"), root.join("home/u1/private"));
+    if non_root {
+        fs::set_permissions(&sfile, fs::Permissions::from_mode(0o000)).unwrap();
+        fs::set_permissions(&sdir, fs::Permissions::from_mode(0o000)).unwrap();
+    }
+    let run_strip =
+        binary().args(["c", "--format", "tar-gzip", "-o", "-", "-q", "-E", ".solveit", "--strip-root", "--skip-unreadable"]).arg(&root).output().unwrap();
+    let run_dot =
+        binary().current_dir(&root).args(["c", "--format", "tar-gzip", "-o", "-", "-q", "-E", ".solveit", "--skip-unreadable", "."]).output().unwrap();
+    let run_empty_dot = binary().current_dir(&empty).args(["c", "--format", "tar-gzip", "-o", "-", "."]).output().unwrap();
+    let run_empty_excl = binary().args(["c", "--format", "tar-gzip", "-o", "-", "-E", ".solveit", "--strip-root"]).arg(&empty).output().unwrap();
+    let no_out = binary().current_dir(&root).args(["c", "--format", "tar-gzip", "."]).output().unwrap();
+    let file_strip = binary().args(["c", "--format", "tar-gzip", "-o", "-", "--strip-root", "--skip-unreadable"]).arg(&sfile).output().unwrap();
+    if non_root {
+        fs::set_permissions(&sfile, fs::Permissions::from_mode(0o644)).unwrap();
+        fs::set_permissions(&sdir, fs::Permissions::from_mode(0o755)).unwrap();
+    }
+    assert!(run_strip.status.success() && run_strip.stderr.is_empty(), "{}", String::from_utf8_lossy(&run_strip.stderr));
+    let mut expected = vec!["home", "home/u1", "home/u1/.ssh", "home/u1/broken", "home/u1/link", "home/u1/notes.md", "shared", "shared/ok.txt"];
+    if !non_root {
+        expected.extend(["home/u1/.ssh/id", "home/u1/private", "home/u1/private/x"]);
+        expected.sort();
+    }
+    assert_eq!(tar_names(&run_strip.stdout), expected);
+    assert!(run_dot.status.success() && tar_names(&run_dot.stdout) == expected);
+    assert!(run_empty_dot.status.success() && tar_names(&run_empty_dot.stdout).is_empty());
+    assert!(run_empty_excl.status.success() && tar_names(&run_empty_excl.stdout).is_empty());
+    assert_eq!(no_out.status.code(), Some(2));
+    assert_eq!(file_strip.status.code(), Some(2));
 }
 
 #[test]
