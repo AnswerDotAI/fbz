@@ -50,6 +50,18 @@ jobs:
         run: |
           uv pip install --system 'fastws-cli>=0.0.42'
           cargo stage --profile dist ${{ runner.os == 'Linux' && '--zig --manylinux 2_31' || '' }}
+      - name: Package native binary
+        run: |
+          mkdir -p bins
+          out="bins/fbz-$(uname -s | tr A-Z a-z)-$(uname -m).tar.gz"
+          python - "$out" <<'PY'
+          import sys, tarfile
+          def norm(ti):
+              ti.mode, ti.uid, ti.gid, ti.uname, ti.gname = 0o755, 0, 0, '', ''
+              return ti
+          with tarfile.open(sys.argv[1], 'w:gz') as tf:
+              tf.add('target/wheel-data/scripts/fbz', arcname='fbz', filter=norm)
+          PY
       - uses: AnswerDotAI/workflows/maturin-build@master
         with:
           args: --profile dist --out dist ${{ runner.os == 'Linux' && '--zig' || '' }}
@@ -58,6 +70,10 @@ jobs:
         with:
           name: wheels-${{ matrix.os }}
           path: dist
+      - uses: actions/upload-artifact@v7
+        with:
+          name: bins-${{ matrix.os }}
+          path: bins
 
   publish:
     if: startsWith(github.ref, 'refs/tags/v')
@@ -70,11 +86,19 @@ jobs:
       - uses: actions/checkout@v7
       - uses: actions/download-artifact@v8
         with:
+          pattern: wheels-*
           path: dist
+          merge-multiple: true
+      - uses: actions/download-artifact@v8
+        with:
+          pattern: bins-*
+          path: bins
           merge-multiple: true
       - uses: softprops/action-gh-release@v3
         with:
-          files: dist/*
+          files: |
+            dist/*
+            bins/*
           generate_release_notes: true
       - uses: pypa/gh-action-pypi-publish@release/v1
         with:

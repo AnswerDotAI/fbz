@@ -57,6 +57,12 @@ brew trust --tap AnswerDotAI/tap
 brew install fbz
 ```
 
+Install a standalone Linux binary directly from [GitHub Releases](https://github.com/AnswerDotAI/fbz/releases/latest) (`fbz-linux-x86_64.tar.gz`, `fbz-linux-aarch64.tar.gz`, and `fbz-darwin-arm64.tar.gz`):
+
+```bash
+curl -fsSL "https://github.com/AnswerDotAI/fbz/releases/latest/download/fbz-linux-$(uname -m).tar.gz" | sudo tar -xz --no-same-owner -C /usr/local/bin fbz
+```
+
 Python 3.11 and later are supported. Prebuilt wheels target Linux on x86-64 and ARM64, and macOS on ARM64. macOS Intel is best-effort and can build from source.
 
 Install the native CLI or add the Rust library from crates.io:
