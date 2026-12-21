@@ -48,10 +48,11 @@ def test_seekable_file_and_persisted_index(tmp_path):
     with fbz.open_indexed(source, index=index_path) as handle:
         assert handle.size == len(plain)
         assert handle.seek(99_990) == 99_990
+        with pytest.raises(TypeError): handle.readinto(b"read only")
         assert handle.read(40) == plain[99_990:100_030]
         handle.seek(-17, io.SEEK_END)
         target = bytearray(20)
-        assert handle.readinto(target) == 17
+        assert handle.readinto(memoryview(target).cast("I")) == 17
         assert target[:17] == plain[-17:]
         assert handle.index_bytes() == encoded
     assert handle.closed

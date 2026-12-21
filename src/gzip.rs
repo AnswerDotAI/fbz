@@ -696,8 +696,7 @@ fn fixed_tables() -> Result<&'static (Huffman, Huffman)> {
 #[derive(Clone, Debug)]
 struct Huffman {
     // `(bit length << 9) | symbol`, indexed by the next `max_bits` stream bits.
-    table: Vec<u16>,
-    max_bits: u8,
+    table: Vec<u16>, max_bits: u8,
 }
 
 impl Huffman {
