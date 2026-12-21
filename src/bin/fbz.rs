@@ -79,8 +79,7 @@ struct WriteArgs {
 #[derive(Args)]
 struct CompressArgs {
     /// Input files, or - for a standalone byte stream.
-    #[arg(required = true, num_args = 1..)] inputs: Vec<String>,
-    #[command(flatten)] write: WriteArgs,
+    #[arg(required = true, num_args = 1..)] inputs: Vec<String>, #[command(flatten)] write: WriteArgs,
     /// Compression format; inferred from -o when possible.
     #[arg(long, value_enum)] format: Option<CompressionFormat>,
     /// Compression level from 1 (fastest) through 9 (smallest); format-specific default.
@@ -88,15 +87,13 @@ struct CompressArgs {
     /// Put generated files in DIRECTORY.
     #[arg(short = 'C', long = "output-dir", conflicts_with = "output")] output_dir: Option<PathBuf>,
     /// Remove inputs after successful standalone compression; not archive creation.
-    #[arg(long = "rm")] remove_input: bool,
-    #[command(flatten)] filters: archive_create::Filters,
+    #[arg(long = "rm")] remove_input: bool, #[command(flatten)] filters: archive_create::Filters,
 }
 
 #[derive(Args)]
 struct DecompressArgs {
     /// Input files, or - for stdin.
-    #[arg(required = true, num_args = 1..)] inputs: Vec<String>,
-    #[command(flatten)] write: WriteArgs,
+    #[arg(required = true, num_args = 1..)] inputs: Vec<String>, #[command(flatten)] write: WriteArgs,
     /// Put generated files or extracted archive entries in DIRECTORY.
     #[arg(short = 'C', long = "output-dir", conflicts_with = "output")] output_dir: Option<PathBuf>,
     /// Force tar or ZIP extraction for stdin or an unusual filename.
@@ -128,8 +125,7 @@ struct TestArgs {
 #[derive(Args)]
 struct IndexArgs {
     /// Bzip2 input files.
-    #[arg(required = true, num_args = 1..)] inputs: Vec<String>,
-    #[command(flatten)] write: WriteArgs,
+    #[arg(required = true, num_args = 1..)] inputs: Vec<String>, #[command(flatten)] write: WriteArgs,
     /// Maximum decoded bytes per input; accepts binary size suffixes.
     #[arg(long, value_parser = parse_size)] max_output: Option<usize>,
 }

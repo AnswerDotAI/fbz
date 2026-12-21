@@ -17,7 +17,7 @@ import io, os
 from pathlib import Path
 from typing import Literal, NamedTuple
 
-from ._core import _IndexedReader, _Reader, __version__, _build_index, _compress, _decompress, _scan, _test_bytes, _test_path
+from ._core import DEFAULT_CACHE_LIMIT, DEFAULT_MEMORY_LIMIT, _IndexedReader, _Reader, __version__, _compress, _decompress, _scan, _test_bytes, _test_path
 
 __all__ = [
     "__version__", "DEFAULT_MEMORY_LIMIT", "DEFAULT_CACHE_LIMIT",
@@ -27,9 +27,6 @@ __all__ = [
     "scan",
     "BadCompressedFile", "bz2_crc32", "ScanResult", "StreamHeaderCandidate", "BlockCandidate", "EndCandidate",
 ]
-
-DEFAULT_MEMORY_LIMIT = 1024 * 1024 * 1024
-DEFAULT_CACHE_LIMIT = 64 * 1024 * 1024
 
 Format = Literal["bzip2", "gzip", "lz4"]
 
@@ -155,10 +152,7 @@ def build_index(
     memory_limit: int = DEFAULT_MEMORY_LIMIT, # Byte budget for scheduled in-flight work
 ) -> bytes: # Serialized binary block index
     "Fully validate `source` and return its source-bound binary block index, optionally writing it to `path`."
-    if isinstance(source, (bytes, bytearray, memoryview)):
-        reader = _IndexedReader.from_bytes(bytes(source), threads, memory_limit, None, DEFAULT_CACHE_LIMIT)
-        encoded = reader.index_bytes()
-    else: encoded = _build_index(os.fspath(source), threads, memory_limit)
+    with open_indexed(source, threads=threads, memory_limit=memory_limit) as reader: encoded = reader.index_bytes()
     if path is not None: Path(path).write_bytes(encoded)
     return encoded
 
@@ -212,6 +206,9 @@ class IndexedBzip2File(io.RawIOBase):
 
     def readinto(self, buffer) -> int:
         "Read decompressed bytes into writable `buffer`, returning bytes written."
+        buffer = memoryview(buffer)
+        if buffer.readonly: raise TypeError("readinto() requires a writable buffer")
+        if buffer.ndim != 1 or buffer.format != 'B': buffer = buffer.cast('B')
         data = self.read(len(buffer))
         buffer[:len(data)] = data
         return len(data)

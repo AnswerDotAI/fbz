@@ -48,7 +48,7 @@ fn py_scan(data: &[u8]) -> PyResult<(Vec<(u64, u8)>, Vec<(u64, u32, bool, u32)>,
 #[pyfunction(name = "bz2_crc32")]
 fn py_bz2_crc32(data: &[u8]) -> u32 { fbz::bz2_crc32(data) }
 
-#[pyfunction(name = "_decompress", signature = (data, format=None, threads=0, memory_limit=fbz::DEFAULT_MEMORY_LIMIT))]
+#[pyfunction(name = "_decompress")]
 fn py_decompress(py: Python<'_>, data: &[u8], format: Option<&str>, threads: usize, memory_limit: usize) -> PyResult<Py<PyBytes>> {
     let options = decode_options(format, threads, memory_limit)?;
     let data = data.to_vec();
@@ -56,7 +56,7 @@ fn py_decompress(py: Python<'_>, data: &[u8], format: Option<&str>, threads: usi
     Ok(PyBytes::new(py, &output).unbind())
 }
 
-#[pyfunction(name = "_compress", signature = (data, format, threads=0, memory_limit=fbz::DEFAULT_MEMORY_LIMIT, level=None))]
+#[pyfunction(name = "_compress")]
 fn py_compress(py: Python<'_>, data: &[u8], format: &str, threads: usize, memory_limit: usize, level: Option<u8>) -> PyResult<Py<PyBytes>> {
     let format = match format {
         "bzip2" => EncodeFormat::Bzip2, "gzip" => EncodeFormat::Gzip, "lz4" => EncodeFormat::Lz4,
@@ -67,16 +67,7 @@ fn py_compress(py: Python<'_>, data: &[u8], format: &str, threads: usize, memory
     Ok(PyBytes::new(py, &output).unbind())
 }
 
-#[pyfunction(name = "_build_index", signature = (path, threads=0, memory_limit=fbz::DEFAULT_MEMORY_LIMIT))]
-fn py_build_index(py: Python<'_>, path: String, threads: usize, memory_limit: usize) -> PyResult<Py<PyBytes>> {
-    let encoded = py.detach(move || {
-        let source = Source::open(path)?;
-        Ok::<_, Error>(fbz::build_index(source.as_slice(), DecodeOptions { threads, memory_limit, ..DecodeOptions::default() })?.to_bytes())
-    }).map_err(python_error)?;
-    Ok(PyBytes::new(py, &encoded).unbind())
-}
-
-#[pyfunction(name = "_test_path", signature = (path, format=None, threads=0, memory_limit=fbz::DEFAULT_MEMORY_LIMIT))]
+#[pyfunction(name = "_test_path")]
 fn py_test_path(py: Python<'_>, path: String, format: Option<&str>, threads: usize, memory_limit: usize) -> PyResult<()> {
     let options = decode_options(format, threads, memory_limit)?;
     py.detach(move || {
@@ -87,7 +78,7 @@ fn py_test_path(py: Python<'_>, path: String, format: Option<&str>, threads: usi
     }).map_err(python_error)
 }
 
-#[pyfunction(name = "_test_bytes", signature = (data, format=None, threads=0, memory_limit=fbz::DEFAULT_MEMORY_LIMIT))]
+#[pyfunction(name = "_test_bytes")]
 fn py_test_bytes(py: Python<'_>, data: &[u8], format: Option<&str>, threads: usize, memory_limit: usize) -> PyResult<()> {
     let options = decode_options(format, threads, memory_limit)?;
     let data = data.to_vec();
@@ -102,7 +93,6 @@ const PY_READINTO_CHUNK: usize = 1024 * 1024;
 #[pymethods]
 impl PyReader {
     #[staticmethod]
-    #[pyo3(signature = (path, format=None, threads=0, memory_limit=fbz::DEFAULT_MEMORY_LIMIT))]
     fn from_path(path: String, format: Option<&str>, threads: usize, memory_limit: usize) -> PyResult<Self> {
         let options = decode_options(format, threads, memory_limit)?;
         Ok(Self { inner: Mutex::new(Reader::open(path, options).map_err(python_error)?) })
@@ -148,7 +138,6 @@ struct PyIndexedReader { inner: Mutex<IndexedReader> }
 #[pymethods]
 impl PyIndexedReader {
     #[staticmethod]
-    #[pyo3(signature = (path, threads=0, memory_limit=fbz::DEFAULT_MEMORY_LIMIT, index_path=None, cache_limit=fbz::DEFAULT_CACHE_LIMIT))]
     fn from_path(py: Python<'_>, path: String, threads: usize, memory_limit: usize, index_path: Option<String>, cache_limit: usize) -> PyResult<Self> {
         let inner = py.detach(move || match index_path {
             Some(index_path) => IndexedReader::open_with_index(path, index_path, cache_limit),
@@ -158,7 +147,6 @@ impl PyIndexedReader {
     }
 
     #[staticmethod]
-    #[pyo3(signature = (data, threads=0, memory_limit=fbz::DEFAULT_MEMORY_LIMIT, index=None, cache_limit=fbz::DEFAULT_CACHE_LIMIT))]
     fn from_bytes(py: Python<'_>, data: &[u8], threads: usize, memory_limit: usize, index: Option<&[u8]>, cache_limit: usize) -> PyResult<Self> {
         let data = data.to_vec();
         let index = index.map(<[u8]>::to_vec);
@@ -214,7 +202,8 @@ fn _core(m: &Bound<'_, PyModule>) -> PyResult<()> {
     m.add_function(wrap_pyfunction!(py_bz2_crc32, m)?)?;
     m.add_function(wrap_pyfunction!(py_decompress, m)?)?;
     m.add_function(wrap_pyfunction!(py_compress, m)?)?;
-    m.add_function(wrap_pyfunction!(py_build_index, m)?)?;
+    m.add("DEFAULT_MEMORY_LIMIT", fbz::DEFAULT_MEMORY_LIMIT)?;
+    m.add("DEFAULT_CACHE_LIMIT", fbz::DEFAULT_CACHE_LIMIT)?;
     m.add_function(wrap_pyfunction!(py_test_path, m)?)?;
     m.add_function(wrap_pyfunction!(py_test_bytes, m)?)?;
     m.add_class::<PyReader>()?;
