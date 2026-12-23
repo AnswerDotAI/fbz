@@ -159,17 +159,17 @@ fn assemble(
         let first_block = blocks.len() as u64;
         let stream_decoded_start = decoded_offset;
         let mut combined_crc = 0_u32;
-        let mut current_bit = header_byte.checked_mul(8).and_then(|bit| bit.checked_add(32)).ok_or_else(offset_overflow)?;
+        let current_bit = header_byte.checked_mul(8).and_then(|bit| bit.checked_add(32)).ok_or_else(offset_overflow)?;
         let mut marker_index = marker_at(markers, current_bit)?;
         loop {
             match &markers[marker_index] {
                 Marker::End(end) => {
                     if end.expected_stream_crc != combined_crc { return Err(Error::Decode { bit_offset: end.bit_offset, source: DecodeError::CrcMismatch }); }
                     let after_eos = end.bit_offset.checked_add(80).ok_or_else(offset_overflow)?;
+                    streams.push(StreamIndex { compressed_header_byte: header_byte, block_size_100k: level, first_block,
+                        block_count: blocks.len() as u64 - first_block, decoded_start: stream_decoded_start, decoded_len: decoded_offset - stream_decoded_start,
+                        eos_bit: end.bit_offset, expected_stream_crc: end.expected_stream_crc });
                     header_byte = after_eos.checked_add(7).ok_or_else(offset_overflow)? / 8;
-                    streams.push(StreamIndex { compressed_header_byte: current_stream_header(current_bit, first_block, &blocks, header_byte),
-                        block_size_100k: level, first_block, block_count: blocks.len() as u64 - first_block, decoded_start: stream_decoded_start,
-                        decoded_len: decoded_offset - stream_decoded_start, eos_bit: end.bit_offset, expected_stream_crc: end.expected_stream_crc });
                     break;
                 }
                 Marker::Block(block) => {
@@ -186,7 +186,6 @@ fn assemble(
                     decoded_offset = decoded_offset.checked_add(decoded_len).ok_or_else(offset_overflow)?;
                     progress(DecodeProgress { compressed_bytes: decoded.end_bit.div_ceil(8), decoded_bytes: decoded_offset });
                     combined_crc = combine_stream_crc(combined_crc, block.expected_crc);
-                    current_bit = markers[end_index].bit_offset();
                     marker_index = end_index;
                 }
             }
@@ -255,15 +254,6 @@ fn parse_header(data: &[u8], byte_offset: u64) -> Result<u8> {
     if &header[..3] != b"BZh" { return Err(Error::Decode { bit_offset: byte_offset * 8, source: DecodeError::InvalidMagic }); }
     if !(b'1'..=b'9').contains(&header[3]) { return Err(Error::Decode { bit_offset: byte_offset * 8 + 24, source: DecodeError::InvalidLevel }); }
     Ok(header[3] - b'0')
-}
-
-fn current_stream_header(current_bit: u64, first_block: u64, blocks: &[BlockIndex], next_header: u64) -> u64 {
-    if let Some(first) = blocks.get(first_block as usize) { (first.compressed_start_bit - 32) / 8 } else {
-        // Empty streams have no block from which to derive the header. `current_bit`
-        // is their EOS position, exactly 32 bits after the header.
-        let candidate = current_bit.saturating_sub(32) / 8;
-        candidate.min(next_header)
-    }
 }
 
 fn required_marker(bit_offset: u64) -> Error { Error::Decode { bit_offset, source: DecodeError::InvalidMagic } }

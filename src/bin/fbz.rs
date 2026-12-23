@@ -13,8 +13,8 @@ use std::{fs, io::{self, IsTerminal, Read, Write}, path::{Path, PathBuf}, proces
 
 use clap::{Args, CommandFactory, Parser, Subcommand, ValueEnum};
 use fbz::{
-    DecodeOptions, DecodeProgress, EncodeOptions, EncodeProgress, Error, Format, Index, OutputSink, Source, WriterSink, build_index_with_progress,
-    decode_stream_to_sink_with_progress, decode_to_writer_with_progress, gzip, lz4,
+    DecodeOptions, DecodeProgress, EncodeOptions, EncodeProgress, Error, Format, Index, OutputSink, Source, WriterSink, decode_stream_to_sink_with_progress,
+    decode_to_writer_with_progress, gzip, lz4,
 };
 use serde_json::{Value, json};
 use tempfile::NamedTempFile;
@@ -177,7 +177,7 @@ fn run(cli: Cli) -> Result<()> {
         Command::Index(args) => run_index(args, options, common.quiet),
         Command::Test(args) => {
             validate_inputs(&args.inputs, true)?;
-            for input in &args.inputs { test_input(input, options, args.max_output, common.quiet)?; }
+            for input in &args.inputs { DecodeInput::open(input, options, args.max_output, common.quiet)?.test()?; }
             Ok(())
         }
     }
@@ -313,12 +313,12 @@ fn run_decode(cli: &DecompressArgs, options: DecodeOptions, quiet: bool) -> Resu
         let extract = should_extract(cli, input);
         if extract {
             let destination = cli.output_dir.as_deref().unwrap_or_else(|| Path::new("."));
-            extract_input(input, destination, cli.write.force, options, cli.max_output, quiet)?;
+            DecodeInput::open(input, options, cli.max_output, quiet)?.extract(destination, cli.write.force)?;
             if cli.remove_input && input != "-" { fs::remove_file(input)?; }
             continue;
         }
         if input == "-" || cli.write.output.as_deref() == Some(Path::new("-")) {
-            decode_input(input, &mut io::stdout().lock(), options, cli.max_output, quiet)?;
+            DecodeInput::open(input, options, cli.max_output, quiet)?.decode(&mut WriterSink::new(io::stdout().lock()))?;
             if cli.remove_input && input != "-" { fs::remove_file(input)?; }
             continue;
         }
@@ -326,8 +326,8 @@ fn run_decode(cli: &DecompressArgs, options: DecodeOptions, quiet: bool) -> Resu
         let output = cli.write.output.clone().unwrap_or_else(|| output_in(input_path, cli.output_dir.as_deref()));
         if input_path == output { return Err(invalid(format!("input and output are both {}", input_path.display()))); }
         if should_skip(&output, cli.write.skip_existing, quiet) { continue; }
-        let source = Source::open(input_path)?;
-        atomic_write(&output, cli.write.force, |writer| decode_data(source.as_slice(), input, writer, options, cli.max_output, quiet))?;
+        let mut src = DecodeInput::open(input, options, cli.max_output, quiet)?;
+        atomic_write(&output, cli.write.force, |writer| src.decode(&mut WriterSink::new(writer)))?;
         preserve_metadata(input_path, &output)?;
         if cli.remove_input { fs::remove_file(input_path)?; }
     }
@@ -341,9 +341,7 @@ fn run_index(cli: &IndexArgs, options: DecodeOptions, quiet: bool) -> Result<()>
         let input_path = Path::new(input);
         let output = cli.write.output.clone().unwrap_or_else(|| PathBuf::from(format!("{}.fbz2i", input_path.display())));
         if output != Path::new("-") && should_skip(&output, cli.write.skip_existing, quiet) { continue; }
-        let source = Source::open(input_path)?;
-        if select_format(input, source.as_slice())? != Format::Bzip2 { return Err(invalid("index is currently supported only for bzip2 inputs")); }
-        let index = build_index_data(source.as_slice(), input, options, cli.max_output, quiet)?;
+        let index = DecodeInput::open(input, options, cli.max_output, quiet)?.index()?;
         let encoded = index.to_bytes();
         if output == Path::new("-") { io::stdout().lock().write_all(&encoded)?; }
         else { atomic_write(&output, cli.write.force, |writer| writer.write_all(&encoded).map_err(Error::from))?; }
@@ -355,24 +353,27 @@ fn run_list(cli: &ListArgs, options: DecodeOptions, quiet: bool) -> Result<()> {
     validate_inputs(&cli.inputs, false)?;
     let mut values = Vec::new();
     for input in &cli.inputs {
-        let source = Source::open(input)?;
-        match select_format(input, source.as_slice())? {
+        let mut src = DecodeInput::open(input, options, cli.max_output, quiet)?;
+        let label = (cli.inputs.len() > 1).then_some(input);
+        let data = src.source.as_slice();
+        let mut sink = LimitedOutput::new(io::sink(), cli.max_output);
+        let progress = |p| src.display.update(p);
+        match src.format {
             Format::Bzip2 => {
-                let index = build_index_data(source.as_slice(), input, options, cli.max_output, quiet)?;
-                if cli.json { values.push(index_json(input, &index)); } else { print_index((cli.inputs.len() > 1).then_some(input), &index); }
+                let index = src.index()?;
+                if cli.json { values.push(index_json(input, &index)); } else { print_index(label, &index); }
             }
             Format::Gzip => {
-                let report = build_gzip_report_data(source.as_slice(), input, options, cli.max_output, quiet)?;
-                if cli.json { values.push(gzip_json(input, &report)); } else { print_gzip_report((cli.inputs.len() > 1).then_some(input), &report); }
+                let report = gzip::decompress_to_writer_with_options_and_progress(data, &mut sink, options, progress)?;
+                if cli.json { values.push(gzip_json(input, &report)); } else { print_gzip_report(label, &report); }
             }
             Format::Lz4 => {
-                let report = build_lz4_report_data(source.as_slice(), input, options, cli.max_output, quiet)?;
-                if cli.json { values.push(lz4_json(input, &report)); } else { print_lz4_report((cli.inputs.len() > 1).then_some(input), &report); }
+                let report = lz4::decompress_to_writer_with_options_and_progress(data, &mut sink, options, progress)?;
+                if cli.json { values.push(lz4_json(input, &report)); } else { print_lz4_report(label, &report); }
             }
             Format::Zip => {
-                let mut display = ProgressDisplay::new(input, source.as_slice().len() as u64, quiet);
-                let report = zip_extract::validate(source.as_slice(), options, cli.max_output, |progress| display.update(progress))?;
-                if cli.json { values.push(zip_json(input, &report)); } else { print_zip_report((cli.inputs.len() > 1).then_some(input), &report); }
+                let report = zip_extract::validate(data, options, cli.max_output, progress)?;
+                if cli.json { values.push(zip_json(input, &report)); } else { print_zip_report(label, &report); }
             }
         }
     }
@@ -384,80 +385,42 @@ fn run_list(cli: &ListArgs, options: DecodeOptions, quiet: bool) -> Result<()> {
     Ok(())
 }
 
-fn extract_input(input: &str, destination: &Path, overwrite: bool, options: DecodeOptions, max_output: Option<usize>, quiet: bool) -> Result<()> {
-    if input == "-" {
-        let mut data = Vec::new();
-        io::stdin().lock().read_to_end(&mut data)?;
-        extract_data(&data, "stdin", destination, overwrite, options, max_output, quiet)
-    } else {
-        let source = Source::open(input)?;
-        extract_data(source.as_slice(), input, destination, overwrite, options, max_output, quiet)
+struct DecodeInput { source: Source, format: Format, options: DecodeOptions, max_output: Option<usize>, display: ProgressDisplay }
+
+impl DecodeInput {
+    fn open(input: &str, options: DecodeOptions, max_output: Option<usize>, quiet: bool) -> Result<Self> {
+        let (source, label) = if input == "-" {
+            let mut data = Vec::new();
+            io::stdin().lock().read_to_end(&mut data)?;
+            (Source::from_bytes(data), "stdin")
+        } else { (Source::open(input)?, input) };
+        let format = Format::detect(label, source.as_slice())?;
+        let display = ProgressDisplay::new(label, source.as_slice().len() as u64, quiet);
+        Ok(Self { source, format, options, max_output, display })
     }
-}
 
-fn extract_data(data: &[u8], label: &str, destination: &Path, overwrite: bool, options: DecodeOptions, max_output: Option<usize>, quiet: bool) -> Result<()> {
-    if select_format(label, data)? == Format::Zip {
-        let mut display = ProgressDisplay::new(label, data.len() as u64, quiet);
-        zip_extract::unpack(data, destination, overwrite, options, max_output, |progress| display.update(progress)).map(|_| ())
-    } else {
-        tar_extract::unpack(destination, overwrite, |writer| decode_data_to_sink(data, label, writer, options, max_output, quiet))
+    fn decode(&mut self, output: &mut impl OutputSink) -> Result<()> {
+        let mut output = LimitedOutput::new(output, self.max_output);
+        decode_stream_to_sink_with_progress(self.format, self.source.as_slice(), &mut output, self.options, |p| self.display.update(p))
     }
-}
 
-fn test_input(input: &str, options: DecodeOptions, max_output: Option<usize>, quiet: bool) -> Result<()> {
-    if input == "-" {
-        let mut data = Vec::new();
-        io::stdin().lock().read_to_end(&mut data)?;
-        return test_data(&data, "stdin", options, max_output, quiet);
+    fn extract(&mut self, destination: &Path, overwrite: bool) -> Result<()> {
+        if self.format == Format::Zip {
+            zip_extract::unpack(self.source.as_slice(), destination, overwrite, self.options, self.max_output, |p| self.display.update(p)).map(|_| ())
+        } else { tar_extract::unpack(destination, overwrite, |writer| self.decode(writer)) }
     }
-    let source = Source::open(input)?;
-    test_data(source.as_slice(), input, options, max_output, quiet)
-}
 
-fn test_data(data: &[u8], label: &str, options: DecodeOptions, max_output: Option<usize>, quiet: bool) -> Result<()> {
-    if select_format(label, data)? == Format::Zip {
-        let mut display = ProgressDisplay::new(label, data.len() as u64, quiet);
-        zip_extract::validate(data, options, max_output, |progress| display.update(progress)).map(|_| ())
-    } else { decode_data(data, label, &mut io::sink(), options, max_output, quiet) }
-}
+    fn test(&mut self) -> Result<()> {
+        if self.format == Format::Zip {
+            zip_extract::validate(self.source.as_slice(), self.options, self.max_output, |p| self.display.update(p)).map(|_| ())
+        } else { self.decode(&mut WriterSink::new(io::sink())) }
+    }
 
-fn decode_input(input: &str, output: &mut impl Write, options: DecodeOptions, max_output: Option<usize>, quiet: bool) -> Result<()> {
-    if input == "-" {
-        let mut data = Vec::new();
-        io::stdin().lock().read_to_end(&mut data)?;
-        decode_data(&data, "stdin", output, options, max_output, quiet)
-    } else { let source = Source::open(input)?; decode_data(source.as_slice(), input, output, options, max_output, quiet) }
-}
-
-fn decode_data(data: &[u8], label: &str, output: &mut impl Write, options: DecodeOptions, max_output: Option<usize>, quiet: bool) -> Result<()> {
-    let mut output = WriterSink::new(output);
-    decode_data_to_sink(data, label, &mut output, options, max_output, quiet)
-}
-
-fn decode_data_to_sink(data: &[u8], label: &str, output: &mut impl OutputSink, options: DecodeOptions, max_output: Option<usize>, quiet: bool) -> Result<()> {
-    let mut output = LimitedOutput::new(output, max_output);
-    let mut display = ProgressDisplay::new(label, data.len() as u64, quiet);
-    decode_stream_to_sink_with_progress(select_format(label, data)?, data, &mut output, options, |progress| display.update(progress))
-}
-
-fn build_gzip_report_data(data: &[u8], label: &str, options: DecodeOptions, max_output: Option<usize>, quiet: bool) -> Result<gzip::Report> {
-    let mut sink = LimitedOutput::new(io::sink(), max_output);
-    let mut display = ProgressDisplay::new(label, data.len() as u64, quiet);
-    gzip::decompress_to_writer_with_options_and_progress(data, &mut sink, options, |progress| display.update(progress))
-}
-
-fn build_lz4_report_data(data: &[u8], label: &str, options: DecodeOptions, max_output: Option<usize>, quiet: bool) -> Result<lz4::Report> {
-    let mut sink = LimitedOutput::new(io::sink(), max_output);
-    let mut display = ProgressDisplay::new(label, data.len() as u64, quiet);
-    lz4::decompress_to_writer_with_options_and_progress(data, &mut sink, options, |progress| display.update(progress))
-}
-
-fn build_index_data(data: &[u8], label: &str, options: DecodeOptions, max_output: Option<usize>, quiet: bool) -> Result<Index> {
-    let mut display = ProgressDisplay::new(label, data.len() as u64, quiet);
-    if let Some(limit) = max_output {
-        let mut sink = LimitedOutput::new(io::sink(), Some(limit));
-        decode_to_writer_with_progress(data, &mut sink, options, |progress| display.update(progress))
-    } else { build_index_with_progress(data, options, |progress| display.update(progress)) }
+    fn index(&mut self) -> Result<Index> {
+        if self.format != Format::Bzip2 { return Err(invalid("index is currently supported only for bzip2 inputs")); }
+        let mut sink = LimitedOutput::new(io::sink(), self.max_output);
+        decode_to_writer_with_progress(self.source.as_slice(), &mut sink, self.options, |p| self.display.update(p))
+    }
 }
 
 struct LimitedOutput<W> { inner: W, written: usize, limit: Option<usize> }
@@ -516,6 +479,10 @@ impl ProgressDisplay {
         let compressed = progress.compressed_bytes.min(self.total);
         let ratio = if compressed == 0 { 0.0 } else { progress.decoded_bytes as f64 / compressed as f64 };
         self.render(compressed, compressed, progress.decoded_bytes, progress.decoded_bytes, ratio);
+        if compressed == self.total {
+            self.finish();
+            self.enabled = false;
+        }
     }
 
     fn update_encode(&mut self, progress: EncodeProgress) {
@@ -604,8 +571,6 @@ fn default_output(input: &Path) -> PathBuf {
     format_extension(input).map_or_else(|| PathBuf::from(format!("{}.out", input.display())), |(_, extension)| input.with_extension(extension))
 }
 
-fn select_format(input: &str, data: &[u8]) -> Result<Format> { Format::detect(input, data) }
-
 fn print_index(input: Option<&String>, index: &Index) {
     if let Some(input) = input { println!("input\t{input}"); }
     println!("compressed_bytes\t{}", index.source_len);
@@ -629,12 +594,12 @@ fn print_gzip_report(input: Option<&String>, report: &gzip::Report) {
     println!("blocks\t{}", report.blocks.len());
     println!("speculative_chunks\t{}", report.speculative_chunks);
     println!("fallback_chunks\t{}", report.fallback_chunks);
+    let mut blocks = report.blocks.iter().peekable();
     for (number, member) in report.members.iter().enumerate() {
+        let mut count = 0;
+        while blocks.next_if(|b| b.member as usize == number).is_some() { count += 1; }
         let name = member.name.as_deref().map(String::from_utf8_lossy).unwrap_or_default();
-        println!(
-            "member\t{number}\tblocks={}\tdecoded={}\tmtime={}\tos={}\tname={name}", member_block_count(report, number), member.decoded_len, member.mtime,
-            member.operating_system
-        );
+        println!("member\t{number}\tblocks={}\tdecoded={}\tmtime={}\tos={}\tname={name}", count, member.decoded_len, member.mtime, member.operating_system);
     }
 }
 
@@ -667,8 +632,6 @@ fn print_zip_report(input: Option<&String>, report: &zip_extract::Report) {
         );
     }
 }
-
-fn member_block_count(report: &gzip::Report, member: usize) -> usize { report.blocks.iter().filter(|block| block.member as usize == member).count() }
 
 fn index_json(input: &str, index: &Index) -> Value {
     json!({

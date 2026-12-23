@@ -70,17 +70,26 @@ impl Huffman {
         let mut counts = [0_u32; MAX_CODE_LEN + 1];
         for &length in lengths { counts[usize::from(length)] += 1; }
         let mut next_code = [0_u32; MAX_CODE_LEN + 1];
-        let mut code = 0_u32;
-        for length in 1..=MAX_CODE_LEN {
-            code = (code + counts[length - 1]) << 1;
+        let mut base = [0_i32; MAX_CODE_LEN + 1];
+        let mut limit = [0_i32; MAX_CODE_LEN + 1];
+        let (mut code, mut first) = (0_u32, 0_u32);
+        for length in usize::from(min_len)..=usize::from(max_len) {
+            // Symbols of each length occupy one contiguous range in canonical order.
             next_code[length] = code;
-            if code + counts[length] > 1_u32 << length { return Err(decode_error(bit_offset, DecodeError::InvalidHuffman)); }
+            base[length] = code as i32 - first as i32;
+            code += counts[length];
+            if code > 1_u32 << length { return Err(decode_error(bit_offset, DecodeError::InvalidHuffman)); }
+            limit[length] = code as i32 - 1;
+            first += counts[length];
+            code <<= 1;
         }
 
+        let mut symbols = vec![0; lengths.len()];
         let mut lut = Box::new([0_u32; LUT_SIZE]);
         for (symbol, &length) in lengths.iter().enumerate() {
             let canonical = next_code[usize::from(length)];
             next_code[usize::from(length)] += 1;
+            symbols[(canonical as i32 - base[usize::from(length)]) as usize] = symbol as u16;
             if length <= LUT_BITS {
                 let fill = 1_usize << (LUT_BITS - length);
                 let start = canonical as usize * fill;
@@ -88,26 +97,6 @@ impl Huffman {
                 lut[start..start + fill].fill(entry);
             }
         }
-
-        let mut symbols = Vec::with_capacity(lengths.len());
-        for length in min_len..=max_len {
-            symbols.extend(lengths.iter().enumerate().filter_map(|(symbol, &value)| (value == length).then_some(symbol as u16)));
-        }
-
-        let mut base = [0_i32; MAX_CODE_LEN + 1];
-        for &length in lengths {
-            if usize::from(length) == MAX_CODE_LEN { continue; }
-            base[usize::from(length) + 1] += 1;
-        }
-        for index in 1..base.len() { base[index] += base[index - 1]; }
-        let mut limit = [0_i32; MAX_CODE_LEN + 1];
-        let mut value = 0_i32;
-        for length in usize::from(min_len)..=usize::from(max_len) {
-            value += counts[length] as i32;
-            limit[length] = value - 1;
-            value <<= 1;
-        }
-        for length in usize::from(min_len) + 1..=usize::from(max_len) { base[length] = ((limit[length - 1] + 1) << 1) - base[length]; }
         Ok(Self { min_len, max_len, limit, base, symbols, lut })
     }
 
