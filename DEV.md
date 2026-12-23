@@ -10,6 +10,7 @@ The CLI has typed `compress/c`, `decompress/d`, `list/l`, `test`, and `index` co
 src/bitreader.rs      bounded MSB-first in-memory bit reads
 src/block.rs          independently decodable block construction and validation
 src/crc.rs            incremental bzip2 block and combined-stream CRC primitives
+src/cursor.rs         bounds-checked little-endian reads for gzip, LZ4 and index headers
 src/decode.rs         serial/parallel decode scheduling and index construction
 src/decoder.rs        bzip2 block machinery and 12-bit Huffman fast tables
 src/bz2_encode/       block-parallel BWT/MTF/Huffman bzip2 encoder
@@ -62,7 +63,7 @@ ZIP structure semantics use `zip` 8.6.0 with all codec features disabled. The cr
 
 ZIP scheduling deliberately uses one parallelism level at a time. A sole DEFLATE entry at least 16 MiB compressed, or an entry at least 64 MiB in a multi-entry archive, uses all requested workers inside the raw DEFLATE decoder. Remaining entries run serial inner decoders concurrently on one Rayon pool. This keeps thread ownership and memory behaviour obvious, avoids nested oversubscription, and lets many ordinary entries naturally absorb stragglers through work stealing.
 
-ZIP creation follows the same policy over uncompressed sizes. One file of at least 16 MiB uses the segmented raw-DEFLATE engine. In multi-file archives, entries at least 64 MiB use that path sequentially, while ordinary entries are compressed concurrently with serial inner DEFLATE. A custom structural writer is smaller and more direct here than contorting the `zip` crate to accept externally segmented raw bitstreams; it writes descriptors, central records, Zip64 structures, Unix modes/symlinks, and extended timestamps while retaining only central-directory metadata. The `zip` crate remains the maintained parser for extraction.
+ZIP creation follows the same policy over uncompressed sizes. One file of at least 16 MiB uses the segmented raw-DEFLATE engine. In multi-file archives, entries at least 64 MiB use that path sequentially, while ordinary entries are compressed concurrently with serial inner DEFLATE. A custom structural writer is smaller and more direct here than contorting the `zip` crate to accept externally segmented raw bitstreams; it writes local and central records, Zip64 structures, Unix modes/symlinks, and extended timestamps while retaining only central-directory metadata. Ordinary entries are encoded before their header is written, so it carries their CRC and sizes. Only the large streamed entries need a data descriptor. The `zip` crate remains the maintained parser for extraction.
 
 Archive creation selects paths once through `rgapi::find_iter` before opening the output. `archive_create.rs` owns the CLI filters, reconstructs required parent entries, rejects duplicate archive names, and excludes the output path. Defaults include hidden and ignored files and preserve symlinks. Tar and ZIP writers receive the same exact `zip::PathInput` list and never recurse; tar explicitly disables symlink following. Dry-run displays this same selection without creating output files or directories. Glob exclusions prune subtrees in rgapi, with `*` confined to a path component and `**` spanning directories.
 
