@@ -38,7 +38,7 @@ pub struct Block { pub frame: u32, pub compressed_start: u64, pub compressed_end
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Report { pub source_len: u64, pub decoded_len: u64, pub frames: Vec<Frame>, pub blocks: Vec<Block> }
 
-#[derive(Clone, Debug)]
+#[derive(Debug)]
 struct BlockLayout { data_start: usize, data_end: usize, stored: bool, expected_checksum: Option<u32> }
 
 #[derive(Clone, Debug)]
@@ -223,34 +223,33 @@ impl<S: OutputSink, P: FnMut(DecodeProgress)> FrameCommitter<'_, S, P> {
     }
 }
 
-fn decode_independent<S: OutputSink, P: FnMut(DecodeProgress)>(
+fn decode_frame<S: OutputSink, P: FnMut(DecodeProgress)>(
     data: &[u8], frame: &FrameHeader, position: &mut usize, options: DecodeOptions, pool: &mut Option<ThreadPool>, committer: &mut FrameCommitter<'_, S, P>
 ) -> Result<()> {
-    let threads = worker_threads(options);
-    let parallel_slots = options.memory_limit / frame.max_block_size;
-    if threads == 1 || parallel_slots < 2 {
+    let threads = if frame.mode == BlockMode::Linked { 1 } else { worker_threads(options) };
+    if threads == 1 {
+        let mut history = if frame.mode == BlockMode::Linked { Vec::with_capacity(WINDOW_SIZE) } else { Vec::new() };
         loop {
             check_output(committer.output)?;
-            let Some(block) = next_block(data, position, frame)? else { break };
-            let decoded = decode_layout_block(data, &block, &[], frame.max_block_size)?;
+            let Some(block) = next_block(data, position, frame)? else { return Ok(()) };
+            let decoded = decode_layout_block(data, &block, &history, frame.max_block_size)?;
+            if frame.mode == BlockMode::Linked { update_history(&mut history, decoded.bytes(data)); }
             committer.commit(&block, decoded)?;
         }
-        return Ok(());
     }
 
     let mut ended = false;
     while !ended {
         check_output(committer.output)?;
-        let mut batch = Vec::new();
+        let mut jobs = Vec::new();
         let mut estimated_work = 0_usize;
         let mut parse_error = None;
-        while batch.len() < MAX_BATCH_BLOCKS && (batch.len() < threads || estimated_work < MIN_PARALLEL_INPUT) {
+        while jobs.len() < MAX_BATCH_BLOCKS && (jobs.len() < threads || estimated_work < MIN_PARALLEL_INPUT) {
             match next_block(data, position, frame) {
                 Ok(Some(block)) => {
-                    estimated_work = estimated_work.saturating_add(if block.stored {
-                        if block.expected_checksum.is_some() { block.data_end - block.data_start } else { 0 }
-                    } else { frame.max_block_size });
-                    batch.push(block);
+                    let reservation = if block.stored { 0 } else { frame.max_block_size };
+                    estimated_work += if block.stored && block.expected_checksum.is_some() { block.data_end - block.data_start } else { reservation };
+                    jobs.push(Job { key: jobs.len(), reservation, payload: block });
                 }
                 Ok(None) => { ended = true; break; }
                 Err(error) => {
@@ -260,13 +259,10 @@ fn decode_independent<S: OutputSink, P: FnMut(DecodeProgress)>(
                 }
             }
         }
-        if batch.is_empty() { return match parse_error { Some(error) => Err(error), None => Ok(()) }; }
-        let parallel_work =
-            batch.len() >= 2 && estimated_work >= MIN_PARALLEL_INPUT && batch.iter().any(|block| !block.stored || block.expected_checksum.is_some());
-        if !parallel_work {
-            for block in batch {
-                let decoded = decode_layout_block(data, &block, &[], frame.max_block_size)?;
-                committer.commit(&block, decoded)?;
+        if jobs.len() < 2 || estimated_work < MIN_PARALLEL_INPUT {
+            for job in jobs {
+                let decoded = decode_layout_block(data, &job.payload, &[], frame.max_block_size)?;
+                committer.commit(&job.payload, decoded)?;
             }
         } else {
             if pool.is_none() {
@@ -275,13 +271,11 @@ fn decode_independent<S: OutputSink, P: FnMut(DecodeProgress)>(
                         .map_err(|error| invalid(error.to_string()))?);
             }
             let pool = pool.as_ref().unwrap();
-            let jobs: Vec<_> = batch.iter().cloned().enumerate()
-                .map(|(key, block)| Job { key, reservation: if block.stored { 0 } else { frame.max_block_size }, payload: block }).collect();
             run_ordered(
                 pool, &jobs, PipelineLimits { memory: options.memory_limit, active: threads.saturating_add(2) },
                 |block| decode_layout_block(data, block, &[], frame.max_block_size), |result| result.as_ref().map_or(0, DecodedBlock::retained_bytes),
                 |results| {
-                    for (key, block) in batch.iter().enumerate() { committer.commit(block, results.take(key)??)?; }
+                    for job in &jobs { committer.commit(&job.payload, results.take(job.key)??)?; }
                     Ok(())
                 })?;
         }
@@ -299,19 +293,6 @@ fn update_history(history: &mut Vec<u8>, bytes: &[u8]) {
     let excess = history.len().saturating_add(bytes.len()).saturating_sub(WINDOW_SIZE);
     if excess != 0 { history.drain(..excess); }
     history.extend_from_slice(bytes);
-}
-
-fn decode_linked<S: OutputSink, P: FnMut(DecodeProgress)>(
-    data: &[u8], frame: &FrameHeader, position: &mut usize, committer: &mut FrameCommitter<'_, S, P>) -> Result<()> {
-    let mut history = Vec::with_capacity(WINDOW_SIZE);
-    loop {
-        check_output(committer.output)?;
-        let Some(block) = next_block(data, position, frame)? else { break };
-        let decoded = decode_layout_block(data, &block, &history, frame.max_block_size)?;
-        update_history(&mut history, decoded.bytes(data));
-        committer.commit(&block, decoded)?;
-    }
-    Ok(())
 }
 
 pub fn decompress(data: &[u8]) -> Result<Vec<u8>> { decompress_with_options(data, DecodeOptions::default()) }
@@ -363,10 +344,7 @@ pub fn decompress_to_sink_with_options_and_progress<S: OutputSink, P: FnMut(Deco
             let mut committer = FrameCommitter { data, output, progress: &mut progress, hasher: frame.content_checksum.then(|| XxHash32::with_seed(0)),
                 decoded_base: decoded_total, decoded: 0, frame_number: u32::try_from(frame_number).map_err(|_| invalid("too many frames"))?, blocks: &mut blocks
             };
-            match frame.mode {
-                BlockMode::Independent => decode_independent(data, &frame, &mut position, options, &mut pool, &mut committer)?,
-                BlockMode::Linked => decode_linked(data, &frame, &mut position, &mut committer)?,
-            }
+            decode_frame(data, &frame, &mut position, options, &mut pool, &mut committer)?;
             if let Some(expected) = frame.content_size && committer.decoded != expected {
                 return Err(invalid(format!("content size mismatch: expected {expected}, decoded {}", committer.decoded)));
             }
