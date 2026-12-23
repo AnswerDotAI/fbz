@@ -1,6 +1,6 @@
 use std::{io::Write, path::Path};
 
-use crate::{DecodeOptions, DecodeProgress, Error, OutputSink, Result, WriterSink, gzip, lz4};
+use crate::{DecodeOptions, DecodeProgress, Error, OutputSink, Result, WriterSink, cursor::Cursor, gzip, lz4};
 
 /// A byte-stream compression format accepted by the unified decoders.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
@@ -52,13 +52,11 @@ impl Format {
 
     /// Infer a format from its leading magic bytes.
     pub fn from_magic(data: &[u8]) -> Option<Self> {
-        if data.starts_with(b"BZh") { Some(Self::Bzip2) }
-        else if data.starts_with(&[0x1f, 0x8b]) { Some(Self::Gzip) }
-        else if data.starts_with(&[0x04, 0x22, 0x4d, 0x18])
-            || data.get(..4).is_some_and(|magic| (0x184d_2a50..=0x184d_2a5f).contains(&u32::from_le_bytes(magic.try_into().unwrap()))) {
-                Some(Self::Lz4)
-            } else if data.starts_with(b"PK\x03\x04") || data.starts_with(b"PK\x05\x06") || data.starts_with(b"PK\x07\x08") { Some(Self::Zip) }
-        else { None }
+        if data.starts_with(b"BZh") { return Some(Self::Bzip2); }
+        if data.starts_with(&[0x1f, 0x8b]) { return Some(Self::Gzip); }
+        if [b"PK\x03\x04", b"PK\x05\x06", b"PK\x07\x08"].iter().any(|magic| data.starts_with(*magic)) { return Some(Self::Zip); }
+        let magic = Cursor { data, position: 0 }.u32()?;
+        (magic == lz4::FRAME_MAGIC || lz4::SKIPPABLE_MAGIC.contains(&magic)).then_some(Self::Lz4)
     }
 }
 

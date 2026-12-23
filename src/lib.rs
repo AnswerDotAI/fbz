@@ -4,6 +4,7 @@ mod bitreader;
 mod block;
 mod bz2_encode;
 mod crc;
+mod cursor;
 mod decode;
 mod decoder;
 pub mod deflate;

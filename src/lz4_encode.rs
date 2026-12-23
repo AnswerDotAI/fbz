@@ -2,9 +2,8 @@ use std::{hash::Hasher as _, io::{self, Read, Write}, mem};
 
 use twox_hash::XxHash32;
 
-use crate::{EncodeOptions, Error, Result, matchfinder::{HashChain, LatestMatch, match_length}, pipeline::StreamingOrdered};
+use crate::{EncodeOptions, Error, Result, lz4::FRAME_MAGIC, matchfinder::{HashChain, LatestMatch, match_length}, pipeline::StreamingOrdered};
 
-const MAGIC: u32 = 0x184d_2204;
 const WINDOW_SIZE: usize = u16::MAX as usize;
 const TARGET_BLOCK_SIZE: usize = 4 * 1024 * 1024;
 const MIN_BLOCK_SIZE: usize = 64 * 1024;
@@ -139,7 +138,7 @@ impl<W: Write> Encoder<W> {
         let flg = 0x64_u8;
         let bd = descriptor_code(block_size) << 4;
         let checksum = (xxhash32(&[flg, bd]) >> 8) as u8;
-        output.write_all(&MAGIC.to_le_bytes())?;
+        output.write_all(&FRAME_MAGIC.to_le_bytes())?;
         output.write_all(&[flg, bd, checksum])?;
         Ok(Self { output: Some(output), pipeline: StreamingOrdered::new(workers, options.memory_limit, "fbz-lz4-encode")?, options,
             buffer: Vec::with_capacity(block_size), block_size, reservation, content_hash: XxHash32::with_seed(0), input_len: 0, output_len: 7, blocks: 0 })

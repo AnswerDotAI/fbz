@@ -2,21 +2,21 @@
 
 use std::io;
 use std::io::ErrorKind;
-use std::{hash::Hasher, io::Write};
+use std::{hash::Hasher, io::Write, ops::RangeInclusive};
 
 use rayon::{ThreadPool, ThreadPoolBuilder};
 use twox_hash::XxHash32;
 
+use crate::cursor::Cursor;
 use crate::history::extend_match;
 use crate::pipeline::{Job, PipelineLimits, run_ordered};
 use crate::{DecodeOptions, DecodeProgress, Error, OutputSink, Result, WriterSink};
 
 pub use crate::lz4_encode::{EncodeReport, Encoder, compress, compress_to_writer};
 
-const FRAME_MAGIC: u32 = 0x184d_2204;
+pub(crate) const FRAME_MAGIC: u32 = 0x184d_2204;
 const LEGACY_MAGIC: u32 = 0x184c_2102;
-const SKIPPABLE_MAGIC_START: u32 = 0x184d_2a50;
-const SKIPPABLE_MAGIC_END: u32 = 0x184d_2a5f;
+pub(crate) const SKIPPABLE_MAGIC: RangeInclusive<u32> = 0x184d_2a50..=0x184d_2a5f;
 const UNCOMPRESSED_BIT: u32 = 1 << 31;
 const WINDOW_SIZE: usize = 64 * 1024;
 const MIN_PARALLEL_INPUT: usize = 1024 * 1024;
@@ -42,9 +42,7 @@ pub struct Report { pub source_len: u64, pub decoded_len: u64, pub frames: Vec<F
 struct BlockLayout { data_start: usize, data_end: usize, stored: bool, expected_checksum: Option<u32> }
 
 #[derive(Clone, Debug)]
-struct FrameHeader {
-    source_start: usize, blocks_start: usize, max_block_size: usize, mode: BlockMode, block_checksums: bool, content_checksum: bool, content_size: Option<u64>
-}
+struct FrameHeader { max_block_size: usize, mode: BlockMode, block_checksums: bool, content_checksum: bool, content_size: Option<u64> }
 
 fn invalid(message: impl Into<String>) -> Error { Error::InvalidLz4(message.into()) }
 
@@ -57,9 +55,8 @@ fn worker_threads(options: DecodeOptions) -> usize {
     if options.threads == 0 { requested.min(AUTO_THREAD_LIMIT) } else { requested }
 }
 
-fn read_u32(data: &[u8], position: usize, context: &str) -> Result<u32> {
-    let bytes = data.get(position..position.saturating_add(4)).ok_or_else(|| invalid(format!("truncated {context} at byte {position}")))?;
-    Ok(u32::from_le_bytes(bytes.try_into().unwrap()))
+fn read_u32(input: &mut Cursor<'_>, context: &str) -> Result<u32> {
+    input.u32().ok_or_else(|| invalid(format!("truncated {context} at byte {}", input.position)))
 }
 
 fn xxhash32(data: &[u8]) -> u32 {
@@ -68,64 +65,42 @@ fn xxhash32(data: &[u8]) -> u32 {
     hasher.finish() as u32
 }
 
-fn parse_frame_header(data: &[u8], start: usize) -> Result<FrameHeader> {
-    let flg = *data.get(start + 4).ok_or_else(|| invalid("truncated frame descriptor"))?;
-    let bd = *data.get(start + 5).ok_or_else(|| invalid("truncated frame descriptor"))?;
+/// Read the descriptor after a frame's magic.
+fn parse_frame_header(input: &mut Cursor<'_>) -> Result<FrameHeader> {
+    let start = input.position;
+    let [flg, bd] = input.array().ok_or_else(|| invalid("truncated frame descriptor"))?;
     if flg & 0xc0 != 0x40 { return Err(invalid(format!("unsupported frame version bits {:02x}", flg & 0xc0))); }
     if flg & 0x02 != 0 || bd & 0x8f != 0 { return Err(invalid("reserved frame descriptor bits are set")); }
     let mode = if flg & 0x20 != 0 { BlockMode::Independent } else { BlockMode::Linked };
-    let block_checksums = flg & 0x10 != 0;
-    let has_content_size = flg & 0x08 != 0;
-    let content_checksum = flg & 0x04 != 0;
-    let has_dictionary = flg & 0x01 != 0;
     let max_block_size = match (bd >> 4) & 0x07 {
         4 => 64 * 1024, 5 => 256 * 1024, 6 => 1024 * 1024, 7 => 4 * 1024 * 1024,
         value => return Err(invalid(format!("unsupported block maximum-size code {value}")))
     };
-    let mut position = start + 6;
-    let content_size = if has_content_size {
-        let bytes = data.get(position..position.saturating_add(8)).ok_or_else(|| invalid("truncated frame content size"))?;
-        position += 8;
-        Some(u64::from_le_bytes(bytes.try_into().unwrap()))
-    } else { None };
-    if has_dictionary {
-        let dictionary = read_u32(data, position, "dictionary ID")?;
+    let content_size = if flg & 0x08 != 0 { Some(input.u64().ok_or_else(|| invalid("truncated frame content size"))?) } else { None };
+    if flg & 0x01 != 0 {
+        let dictionary = read_u32(input, "dictionary ID")?;
         return Err(invalid(format!("external dictionary {dictionary:08x} is not supported")));
     }
-    let expected_header_checksum = *data.get(position).ok_or_else(|| invalid("truncated frame header checksum"))?;
-    let descriptor = data.get(start + 4..position).ok_or_else(|| invalid("invalid frame descriptor range"))?;
-    let header_checksum = (xxhash32(descriptor) >> 8) as u8;
-    if header_checksum != expected_header_checksum {
-        return Err(invalid(format!("header checksum mismatch: expected {expected_header_checksum:02x}, decoded {header_checksum:02x}")));
-    }
-    position += 1;
-    Ok(FrameHeader { source_start: start, blocks_start: position, max_block_size, mode, block_checksums, content_checksum, content_size })
+    let checksum = (xxhash32(&input.data[start..input.position]) >> 8) as u8;
+    let [expected] = input.array().ok_or_else(|| invalid("truncated frame header checksum"))?;
+    if checksum != expected { return Err(invalid(format!("header checksum mismatch: expected {expected:02x}, decoded {checksum:02x}"))); }
+    Ok(FrameHeader { max_block_size, mode, block_checksums: flg & 0x10 != 0, content_checksum: flg & 0x04 != 0, content_size })
 }
 
-fn next_block(data: &[u8], position: &mut usize, frame: &FrameHeader) -> Result<Option<BlockLayout>> {
-    let value = read_u32(data, *position, "block header")?;
-    *position += 4;
+fn next_block(input: &mut Cursor<'_>, frame: &FrameHeader) -> Result<Option<BlockLayout>> {
+    let start = input.position;
+    let value = read_u32(input, "block header")?;
     if value == 0 { return Ok(None); }
     let stored = value & UNCOMPRESSED_BIT != 0;
     let size = (value & !UNCOMPRESSED_BIT) as usize;
     if size == 0 || size > frame.max_block_size {
-        return Err(invalid(format!("block at byte {} has invalid size {size} for {}-byte frames", *position - 4, frame.max_block_size)));
+        return Err(invalid(format!("block at byte {start} has invalid size {size} for {}-byte frames", frame.max_block_size)));
     }
-    let data_start = *position;
-    let data_end = position.checked_add(size).filter(|&end| end <= data.len()).ok_or_else(|| invalid("block data exceeds the frame"))?;
-    *position = data_end;
-    let expected_checksum = if frame.block_checksums {
-        let checksum = read_u32(data, *position, "block checksum")?;
-        *position += 4;
-        Some(checksum)
-    } else { None };
+    let data_start = input.position;
+    input.bytes(size).ok_or_else(|| invalid("block data exceeds the frame"))?;
+    let data_end = input.position;
+    let expected_checksum = frame.block_checksums.then(|| read_u32(input, "block checksum")).transpose()?;
     Ok(Some(BlockLayout { data_start, data_end, stored, expected_checksum }))
-}
-
-fn skip_frame(data: &[u8], position: usize) -> Result<usize> {
-    let length = read_u32(data, position + 4, "skippable-frame length")? as usize;
-    position.checked_add(8).and_then(|value| value.checked_add(length)).filter(|&end| end <= data.len())
-        .ok_or_else(|| invalid("skippable frame exceeds the input"))
 }
 
 fn read_length(input: &[u8], position: &mut usize, initial: usize) -> Result<usize> {
@@ -224,14 +199,15 @@ impl<S: OutputSink, P: FnMut(DecodeProgress)> FrameCommitter<'_, S, P> {
 }
 
 fn decode_frame<S: OutputSink, P: FnMut(DecodeProgress)>(
-    data: &[u8], frame: &FrameHeader, position: &mut usize, options: DecodeOptions, pool: &mut Option<ThreadPool>, committer: &mut FrameCommitter<'_, S, P>
+    input: &mut Cursor<'_>, frame: &FrameHeader, options: DecodeOptions, pool: &mut Option<ThreadPool>, committer: &mut FrameCommitter<'_, S, P>
 ) -> Result<()> {
+    let data = input.data;
     let threads = if frame.mode == BlockMode::Linked { 1 } else { worker_threads(options) };
     if threads == 1 {
         let mut history = if frame.mode == BlockMode::Linked { Vec::with_capacity(WINDOW_SIZE) } else { Vec::new() };
         loop {
             check_output(committer.output)?;
-            let Some(block) = next_block(data, position, frame)? else { return Ok(()) };
+            let Some(block) = next_block(input, frame)? else { return Ok(()) };
             let decoded = decode_layout_block(data, &block, &history, frame.max_block_size)?;
             if frame.mode == BlockMode::Linked { update_history(&mut history, decoded.bytes(data)); }
             committer.commit(&block, decoded)?;
@@ -245,7 +221,7 @@ fn decode_frame<S: OutputSink, P: FnMut(DecodeProgress)>(
         let mut estimated_work = 0_usize;
         let mut parse_error = None;
         while jobs.len() < MAX_BATCH_BLOCKS && (jobs.len() < threads || estimated_work < MIN_PARALLEL_INPUT) {
-            match next_block(data, position, frame) {
+            match next_block(input, frame) {
                 Ok(Some(block)) => {
                     let reservation = if block.stored { 0 } else { frame.max_block_size };
                     estimated_work += if block.stored && block.expected_checksum.is_some() { block.data_end - block.data_start } else { reservation };
@@ -328,39 +304,42 @@ pub fn decompress_to_sink_with_options_and_progress<S: OutputSink, P: FnMut(Deco
     let mut frames = Vec::new();
     let mut blocks = Vec::new();
     let mut decoded_total = 0_u64;
-    let mut position = 0_usize;
+    let mut input = Cursor { data, position: 0 };
     let mut pool = None;
-    while position < data.len() {
+    while !input.rest().is_empty() {
         check_output(output)?;
-        let magic = read_u32(data, position, "frame magic")?;
-        if (SKIPPABLE_MAGIC_START..=SKIPPABLE_MAGIC_END).contains(&magic) { position = skip_frame(data, position)?; continue; }
+        let start = input.position;
+        let magic = read_u32(&mut input, "frame magic")?;
+        if SKIPPABLE_MAGIC.contains(&magic) {
+            let length = read_u32(&mut input, "skippable-frame length")?;
+            input.bytes(length as usize).ok_or_else(|| invalid("skippable frame exceeds the input"))?;
+            continue;
+        }
         if magic == LEGACY_MAGIC { return Err(invalid("legacy LZ4 frames are not supported")); }
-        if magic != FRAME_MAGIC { return Err(invalid(format!("wrong magic {magic:08x} at byte {position}"))); }
+        if magic != FRAME_MAGIC { return Err(invalid(format!("wrong magic {magic:08x} at byte {start}"))); }
         let frame_number = frames.len();
-        let frame = parse_frame_header(data, position)?;
-        position = frame.blocks_start;
+        let frame = parse_frame_header(&mut input)?;
         let first_block = blocks.len();
         let decoded_len = {
             let mut committer = FrameCommitter { data, output, progress: &mut progress, hasher: frame.content_checksum.then(|| XxHash32::with_seed(0)),
                 decoded_base: decoded_total, decoded: 0, frame_number: u32::try_from(frame_number).map_err(|_| invalid("too many frames"))?, blocks: &mut blocks
             };
-            decode_frame(data, &frame, &mut position, options, &mut pool, &mut committer)?;
+            decode_frame(&mut input, &frame, options, &mut pool, &mut committer)?;
             if let Some(expected) = frame.content_size && committer.decoded != expected {
                 return Err(invalid(format!("content size mismatch: expected {expected}, decoded {}", committer.decoded)));
             }
             if frame.content_checksum {
-                let expected = read_u32(data, position, "content checksum")?;
-                position += 4;
+                let expected = read_u32(&mut input, "content checksum")?;
                 let actual = committer.hasher.take().unwrap().finish() as u32;
                 if actual != expected { return Err(invalid(format!("content checksum mismatch: expected {expected:08x}, decoded {actual:08x}"))); }
             }
             committer.decoded
         };
         decoded_total = decoded_total.checked_add(decoded_len).ok_or_else(|| invalid("decoded length overflows u64"))?;
-        frames.push(Frame { compressed_start: frame.source_start as u64, compressed_end: position as u64, decoded_start: decoded_total - decoded_len,
-            decoded_len, block_max_size: frame.max_block_size as u32, block_mode: frame.mode, block_checksums: frame.block_checksums,
+        frames.push(Frame { compressed_start: start as u64, compressed_end: input.position as u64, decoded_start: decoded_total - decoded_len, decoded_len,
+            block_max_size: frame.max_block_size as u32, block_mode: frame.mode, block_checksums: frame.block_checksums,
             content_checksum: frame.content_checksum, declared_content_size: frame.content_size, first_block, block_count: blocks.len() - first_block });
-        progress(DecodeProgress { compressed_bytes: position as u64, decoded_bytes: decoded_total });
+        progress(DecodeProgress { compressed_bytes: input.position as u64, decoded_bytes: decoded_total });
     }
     if frames.is_empty() { return Err(invalid("input contains no LZ4 frames")); }
     output.flush()?;

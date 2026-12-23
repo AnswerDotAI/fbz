@@ -1,6 +1,6 @@
 use std::{fs, path::Path};
 
-use crate::{Error, Result};
+use crate::{Error, Result, cursor::Cursor};
 
 const MAGIC: &[u8; 8] = b"FBZ2IDX\0";
 const VERSION: u32 = 1;
@@ -61,30 +61,29 @@ impl Index {
         if encoded.len() < CHECKSUM_LEN { return Err(invalid("truncated header")); }
         let (payload, checksum) = encoded.split_at(encoded.len() - CHECKSUM_LEN);
         if blake3::hash(payload).as_bytes() != checksum { return Err(invalid("payload checksum mismatch")); }
-        let mut reader = IndexReader::new(payload);
-        if reader.take(8)? != MAGIC { return Err(invalid("bad magic")); }
-        if reader.u32()? != VERSION { return Err(invalid("unsupported version")); }
-        let source_len = reader.u64()?;
-        let source_hash: [u8; 32] = reader.take(32)?.try_into().unwrap();
-        let decoded_len = reader.u64()?;
-        let stream_count = reader.usize("stream count")?;
-        let block_count = reader.usize("block count")?;
+        let mut input = Cursor { data: payload, position: 0 };
+        let truncated = || invalid("truncated payload");
+        let count = |value: u64, name| usize::try_from(value).map_err(|_| invalid(format!("{name} does not fit this platform")));
+        if input.bytes(8).ok_or_else(truncated)? != MAGIC { return Err(invalid("bad magic")); }
+        if input.u32().ok_or_else(truncated)? != VERSION { return Err(invalid("unsupported version")); }
+        let source_len = input.u64().ok_or_else(truncated)?;
+        let source_hash: [u8; 32] = input.array().ok_or_else(truncated)?;
+        let decoded_len = input.u64().ok_or_else(truncated)?;
+        let stream_count = count(input.u64().ok_or_else(truncated)?, "stream count")?;
+        let block_count = count(input.u64().ok_or_else(truncated)?, "block count")?;
         if source_len != source.len() as u64 || source_hash != *blake3::hash(source).as_bytes() { return Err(invalid("source identity mismatch")); }
         let required = stream_count.checked_mul(53).and_then(|size| block_count.checked_mul(44).and_then(|blocks| size.checked_add(blocks)))
             .ok_or_else(|| invalid("record counts overflow"))?;
-        if reader.remaining() != required { return Err(invalid("record counts do not match payload length")); }
+        if input.rest().len() != required { return Err(invalid("record counts do not match payload length")); }
 
-        let mut streams = Vec::with_capacity(stream_count);
-        for _ in 0..stream_count {
-            streams.push(StreamIndex { compressed_header_byte: reader.u64()?, block_size_100k: reader.byte()?, first_block: reader.u64()?,
-                block_count: reader.u64()?, decoded_start: reader.u64()?, decoded_len: reader.u64()?, eos_bit: reader.u64()?, expected_stream_crc: reader.u32()?
-            });
-        }
-        let mut blocks = Vec::with_capacity(block_count);
-        for _ in 0..block_count {
-            blocks.push(BlockIndex { compressed_start_bit: reader.u64()?, compressed_end_bit: reader.u64()?, decoded_start: reader.u64()?,
-                decoded_len: reader.u64()?, expected_crc: reader.u32()?, stream: reader.u64()? });
-        }
+        let streams = (0..stream_count).map(|_| {
+            Some(StreamIndex { compressed_header_byte: input.u64()?, block_size_100k: input.array::<1>()?[0], first_block: input.u64()?,
+                block_count: input.u64()?, decoded_start: input.u64()?, decoded_len: input.u64()?, eos_bit: input.u64()?, expected_stream_crc: input.u32()? })
+        }).collect::<Option<_>>().ok_or_else(truncated)?;
+        let blocks = (0..block_count).map(|_| {
+            Some(BlockIndex { compressed_start_bit: input.u64()?, compressed_end_bit: input.u64()?, decoded_start: input.u64()?, decoded_len: input.u64()?,
+                expected_crc: input.u32()?, stream: input.u64()? })
+        }).collect::<Option<_>>().ok_or_else(truncated)?;
         let index = Self { source_len, source_hash, decoded_len, streams, blocks };
         index.validate()?;
         Ok(index)
@@ -132,26 +131,3 @@ fn invalid(message: impl Into<String>) -> Error { Error::InvalidIndex(message.in
 fn put_u32(out: &mut Vec<u8>, value: u32) { out.extend_from_slice(&value.to_le_bytes()); }
 
 fn put_u64(out: &mut Vec<u8>, value: u64) { out.extend_from_slice(&value.to_le_bytes()); }
-
-struct IndexReader<'a> { data: &'a [u8], pos: usize }
-
-impl<'a> IndexReader<'a> {
-    fn new(data: &'a [u8]) -> Self { Self { data, pos: 0 } }
-
-    fn remaining(&self) -> usize { self.data.len() - self.pos }
-
-    fn take(&mut self, count: usize) -> Result<&'a [u8]> {
-        let end = self.pos.checked_add(count).ok_or_else(|| invalid("offset overflow"))?;
-        let value = self.data.get(self.pos..end).ok_or_else(|| invalid("truncated payload"))?;
-        self.pos = end;
-        Ok(value)
-    }
-
-    fn byte(&mut self) -> Result<u8> { Ok(self.take(1)?[0]) }
-
-    fn u32(&mut self) -> Result<u32> { Ok(u32::from_le_bytes(self.take(4)?.try_into().unwrap())) }
-
-    fn u64(&mut self) -> Result<u64> { Ok(u64::from_le_bytes(self.take(8)?.try_into().unwrap())) }
-
-    fn usize(&mut self, name: &str) -> Result<usize> { usize::try_from(self.u64()?).map_err(|_| invalid(format!("{name} does not fit this platform"))) }
-}

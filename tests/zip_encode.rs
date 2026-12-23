@@ -46,3 +46,18 @@ fn zip_encoder_uses_parallel_deflate_for_a_large_entry() {
     assert!(decoded.status.success());
     assert_eq!(decoded.stdout, plain);
 }
+
+#[test]
+fn zip_stored_entries_are_readable_from_a_stream() {
+    let directory = tempfile::tempdir().unwrap();
+    let files: [(&str, &[u8]); 2] = [("empty", b""), ("stored", b"incompressible")];
+    for (name, bytes) in files { fs::write(directory.path().join(name), bytes).unwrap(); }
+    let mut encoded = Vec::new();
+    let inputs = files.map(|(name, _)| PathInput { source: directory.path().join(name), archive_path: name.into() });
+    create_to_writer(&inputs, &mut encoded, EncodeOptions::default()).unwrap();
+    let mut stream = encoded.as_slice();
+    for (name, bytes) in files {
+        let file = zip::read::read_zipfile_from_stream(&mut stream).unwrap().unwrap();
+        assert_eq!((file.name(), file.crc32(), file.size()), (name, fbz::gzip::crc32(bytes), bytes.len() as u64));
+    }
+}

@@ -8,9 +8,12 @@ use rayon::ThreadPoolBuilder;
 
 use crate::{EncodeOptions, Error, Result, deflate, pipeline::{Job, PipelineLimits, run_ordered}};
 
-const UTF8_DATA_DESCRIPTOR: u16 = 0x0808;
+const UTF8_NAME: u16 = 0x0800;
+const DATA_DESCRIPTOR: u16 = 0x0008;
 const METHOD_STORED: u16 = 0;
 const METHOD_DEFLATE: u16 = 8;
+const MADE_BY: u16 = (3 << 8) | 45; // Unix, specification 4.5
+const ZIP32_LIMIT: u64 = u32::MAX as u64;
 const SMALL_WORKING_MEMORY: usize = 8 * 1024 * 1024;
 const SINGLE_ENTRY_PARALLEL: u64 = 16 * 1024 * 1024;
 const MULTI_ENTRY_PARALLEL: u64 = 64 * 1024 * 1024;
@@ -22,13 +25,7 @@ pub struct PathInput { pub source: PathBuf, pub archive_path: PathBuf }
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum Kind { File, Directory, Symlink }
 
-#[derive(Clone, Debug)]
 struct Entry { source: PathBuf, name: String, kind: Kind, size: u64, mode: u32, modified: Option<u32> }
-
-#[derive(Clone, Debug)]
-struct CentralEntry {
-    name: String, method: u16, crc: u32, compressed_size: u64, uncompressed_size: u64, local_offset: u64, mode: u32, modified: Option<u32>, zip64: bool
-}
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct EncodeReport { pub entries: usize, pub input_len: u64, pub output_len: u64 }
@@ -36,15 +33,7 @@ pub struct EncodeReport { pub entries: usize, pub input_len: u64, pub output_len
 fn invalid(message: impl Into<String>) -> Error { Error::InvalidZip(message.into()) }
 
 #[cfg(unix)]
-fn mode(metadata: &Metadata) -> u32 {
-    use std::os::unix::fs::{FileTypeExt, PermissionsExt};
-    let kind = if metadata.file_type().is_symlink() { 0o120000 }
-    else if metadata.is_dir() { 0o040000 }
-    else if metadata.file_type().is_file() { 0o100000 }
-    else if metadata.file_type().is_fifo() { 0o010000 }
-    else { 0 };
-    kind | metadata.permissions().mode()
-}
+fn mode(metadata: &Metadata) -> u32 { std::os::unix::fs::MetadataExt::mode(metadata) }
 
 #[cfg(not(unix))]
 fn mode(metadata: &Metadata) -> u32 { if metadata.is_dir() { 0o040755 } else { 0o100644 } }
@@ -95,180 +84,123 @@ impl<W: Write> Write for CountingWriter<W> {
     fn flush(&mut self) -> io::Result<()> { self.inner.flush() }
 }
 
-fn push_u16(output: &mut impl Write, value: u16) -> io::Result<()> { output.write_all(&value.to_le_bytes()) }
-fn push_u32(output: &mut impl Write, value: u32) -> io::Result<()> { output.write_all(&value.to_le_bytes()) }
-fn push_u64(output: &mut impl Write, value: u64) -> io::Result<()> { output.write_all(&value.to_le_bytes()) }
+/// Header values for an encoded entry. The CRC and sizes of a `streamed` entry stay zero until its data has been written.
+struct Record<'a> { entry: &'a Entry, method: u16, crc: u32, compressed: u64, uncompressed: u64, offset: u64, zip64: bool, streamed: bool }
 
-fn timestamp_extra(modified: Option<u32>) -> Vec<u8> {
-    let Some(modified) = modified else { return Vec::new() };
-    let mut extra = Vec::with_capacity(9);
-    extra.extend_from_slice(&0x5455_u16.to_le_bytes());
-    extra.extend_from_slice(&5_u16.to_le_bytes());
-    extra.push(1);
-    extra.extend_from_slice(&modified.to_le_bytes());
-    extra
+impl Record<'_> {
+    /// Append the fields common to both headers and return the extra field that follows the name. Zip64 moves `values` there.
+    fn push_fields(&self, out: &mut Vec<u8>, zip64: bool, values: &[u64]) -> Result<Vec<u8>> {
+        let mut extra = Vec::new();
+        if zip64 {
+            extra.extend(1_u16.to_le_bytes());
+            extra.extend((values.len() as u16 * 8).to_le_bytes());
+            extra.extend(values.iter().flat_map(|value| value.to_le_bytes()));
+        }
+        if let Some(modified) = self.entry.modified {
+            extra.extend([0x55, 0x54, 5, 0, 1]);
+            extra.extend(modified.to_le_bytes());
+        }
+        let size = |value: u64| if zip64 { u32::MAX } else { value as u32 }.to_le_bytes();
+        let name_len = u16::try_from(self.entry.name.len()).map_err(|_| invalid("ZIP path exceeds 65535 bytes"))?;
+        out.extend(if zip64 { 45_u16 } else { 20 }.to_le_bytes());
+        out.extend(if self.streamed { UTF8_NAME | DATA_DESCRIPTOR } else { UTF8_NAME }.to_le_bytes());
+        out.extend(self.method.to_le_bytes());
+        out.extend([0; 4]); // DOS time and date
+        out.extend(self.crc.to_le_bytes());
+        out.extend(size(self.compressed));
+        out.extend(size(self.uncompressed));
+        out.extend(name_len.to_le_bytes());
+        out.extend((extra.len() as u16).to_le_bytes());
+        Ok(extra)
+    }
+
+    fn local_header(&self) -> Result<Vec<u8>> {
+        let mut out = 0x0403_4b50_u32.to_le_bytes().to_vec();
+        let extra = self.push_fields(&mut out, self.zip64, &[self.uncompressed, self.compressed])?;
+        out.extend(self.entry.name.as_bytes());
+        out.extend(extra);
+        Ok(out)
+    }
+
+    fn descriptor(&self) -> Result<Vec<u8>> {
+        let mut out = 0x0807_4b50_u32.to_le_bytes().to_vec();
+        out.extend(self.crc.to_le_bytes());
+        for size in [self.compressed, self.uncompressed] {
+            if self.zip64 { out.extend(size.to_le_bytes()); }
+            else if size < ZIP32_LIMIT { out.extend((size as u32).to_le_bytes()); }
+            else { return Err(invalid(format!("{} grew past 4 GiB during compression", self.entry.name))); }
+        }
+        Ok(out)
+    }
+
+    fn central_header(&self) -> Result<Vec<u8>> {
+        let zip64 = self.zip64 || self.offset >= ZIP32_LIMIT;
+        let mut out = 0x0201_4b50_u32.to_le_bytes().to_vec();
+        out.extend(MADE_BY.to_le_bytes());
+        let extra = self.push_fields(&mut out, zip64, &[self.uncompressed, self.compressed, self.offset])?;
+        out.extend([0; 6]); // Comment length, disk number and internal attributes
+        out.extend((self.entry.mode << 16).to_le_bytes());
+        out.extend(if zip64 { u32::MAX } else { self.offset as u32 }.to_le_bytes());
+        out.extend(self.entry.name.as_bytes());
+        out.extend(extra);
+        Ok(out)
+    }
 }
 
 fn may_need_zip64(size: u64) -> bool { size >= 0xff00_0000 }
 
-fn write_local_header(output: &mut impl Write, entry: &Entry, method: u16, zip64: bool) -> Result<()> {
-    let name = entry.name.as_bytes();
-    let mut extra = Vec::new();
-    if zip64 {
-        extra.extend_from_slice(&1_u16.to_le_bytes());
-        extra.extend_from_slice(&16_u16.to_le_bytes());
-        extra.extend_from_slice(&entry.size.to_le_bytes());
-        extra.extend_from_slice(&0_u64.to_le_bytes());
-    }
-    extra.extend_from_slice(&timestamp_extra(entry.modified));
-    push_u32(output, 0x0403_4b50)?;
-    push_u16(output, if zip64 { 45 } else { 20 })?;
-    push_u16(output, UTF8_DATA_DESCRIPTOR)?;
-    push_u16(output, method)?;
-    push_u16(output, 0)?;
-    push_u16(output, 0)?;
-    push_u32(output, 0)?;
-    push_u32(output, if zip64 { u32::MAX } else { 0 })?;
-    push_u32(output, if zip64 { u32::MAX } else { 0 })?;
-    push_u16(output, name.len().try_into().map_err(|_| invalid("ZIP path exceeds 65535 bytes"))?)?;
-    push_u16(output, extra.len().try_into().map_err(|_| invalid("ZIP local extra data is too large"))?)?;
-    output.write_all(name)?;
-    output.write_all(&extra)?;
-    Ok(())
+fn prepare(entry: &Entry, level: u8) -> Result<(Record<'_>, Vec<u8>)> {
+    let plain = match entry.kind { Kind::Directory => Vec::new(), Kind::Symlink => symlink_bytes(&entry.source)?, Kind::File => fs::read(&entry.source)? };
+    let uncompressed = plain.len() as u64;
+    let (method, crc, bytes) = if entry.kind == Kind::File {
+        let (encoded, report) = deflate::compress_bytes_serial(&plain, level)?;
+        if encoded.len() < plain.len() { (METHOD_DEFLATE, report.crc, encoded) } else { (METHOD_STORED, report.crc, plain) }
+    } else { (METHOD_STORED, crc32fast::hash(&plain), plain) };
+    let zip64 = may_need_zip64(uncompressed);
+    Ok((Record { entry, method, crc, compressed: bytes.len() as u64, uncompressed, offset: 0, zip64, streamed: false }, bytes))
 }
 
-fn write_descriptor(output: &mut impl Write, crc: u32, compressed: u64, uncompressed: u64, zip64: bool) -> Result<()> {
-    push_u32(output, 0x0807_4b50)?;
-    push_u32(output, crc)?;
-    if zip64 {
-        push_u64(output, compressed)?;
-        push_u64(output, uncompressed)?;
-    } else {
-        push_u32(output, compressed.try_into().map_err(|_| invalid("compressed ZIP entry unexpectedly requires Zip64"))?)?;
-        push_u32(output, uncompressed.try_into().map_err(|_| invalid("ZIP entry unexpectedly requires Zip64"))?)?;
-    }
-    Ok(())
+fn write_prepared<'a, W: Write>(output: &mut CountingWriter<W>, (mut record, bytes): (Record<'a>, Vec<u8>)) -> Result<Record<'a>> {
+    record.offset = output.position;
+    output.write_all(&record.local_header()?)?;
+    output.write_all(&bytes)?;
+    Ok(record)
 }
 
-fn write_central(output: &mut impl Write, entry: &CentralEntry) -> Result<()> {
-    let name = entry.name.as_bytes();
-    let size64 = entry.uncompressed_size > u32::MAX as u64;
-    let compressed64 = entry.compressed_size > u32::MAX as u64;
-    let offset64 = entry.local_offset > u32::MAX as u64;
-    let mut zip64_values = Vec::new();
-    if size64 { zip64_values.extend_from_slice(&entry.uncompressed_size.to_le_bytes()) }
-    if compressed64 { zip64_values.extend_from_slice(&entry.compressed_size.to_le_bytes()) }
-    if offset64 { zip64_values.extend_from_slice(&entry.local_offset.to_le_bytes()) }
-    let mut extra = Vec::new();
-    if !zip64_values.is_empty() {
-        extra.extend_from_slice(&1_u16.to_le_bytes());
-        extra.extend_from_slice(&(zip64_values.len() as u16).to_le_bytes());
-        extra.extend_from_slice(&zip64_values);
-    }
-    extra.extend_from_slice(&timestamp_extra(entry.modified));
-    let needed = if entry.zip64 || !zip64_values.is_empty() { 45 } else { 20 };
-    push_u32(output, 0x0201_4b50)?;
-    push_u16(output, (3 << 8) | needed)?;
-    push_u16(output, needed)?;
-    push_u16(output, UTF8_DATA_DESCRIPTOR)?;
-    push_u16(output, entry.method)?;
-    push_u16(output, 0)?;
-    push_u16(output, 0)?;
-    push_u32(output, entry.crc)?;
-    push_u32(output, if compressed64 { u32::MAX } else { entry.compressed_size as u32 })?;
-    push_u32(output, if size64 { u32::MAX } else { entry.uncompressed_size as u32 })?;
-    push_u16(output, name.len().try_into().map_err(|_| invalid("ZIP path exceeds 65535 bytes"))?)?;
-    push_u16(output, extra.len().try_into().map_err(|_| invalid("ZIP central extra data is too large"))?)?;
-    push_u16(output, 0)?;
-    push_u16(output, 0)?;
-    push_u16(output, 0)?;
-    push_u32(output, entry.mode << 16)?;
-    push_u32(output, if offset64 { u32::MAX } else { entry.local_offset as u32 })?;
-    output.write_all(name)?;
-    output.write_all(&extra)?;
-    Ok(())
+fn write_streamed<'a, W: Write>(output: &mut CountingWriter<W>, entry: &'a Entry, options: EncodeOptions) -> Result<Record<'a>> {
+    let mut record = Record { entry, method: METHOD_DEFLATE, crc: 0, compressed: 0, uncompressed: 0, offset: output.position, zip64: may_need_zip64(entry.size),
+        streamed: true };
+    output.write_all(&record.local_header()?)?;
+    let report = deflate::compress_to_writer(&mut File::open(&entry.source)?, output, options)?;
+    (record.crc, record.compressed, record.uncompressed) = (report.crc, report.output_len, report.input_len);
+    output.write_all(&record.descriptor()?)?;
+    Ok(record)
 }
 
-fn stored_bytes(entry: &Entry) -> Result<Vec<u8>> {
-    match entry.kind {
-        Kind::Directory => Ok(Vec::new()), Kind::Symlink => symlink_bytes(&entry.source), Kind::File => fs::read(&entry.source).map_err(Error::from)
+fn finish_archive<W: Write>(output: &mut CountingWriter<W>, records: &[Record<'_>]) -> Result<()> {
+    let start = output.position;
+    for record in records { output.write_all(&record.central_header()?)?; }
+    let end = output.position;
+    let (count, size) = (records.len() as u64, end - start);
+    let mut out = Vec::new();
+    if records.iter().any(|record| record.zip64) || count >= u16::MAX as u64 || start >= ZIP32_LIMIT || size >= ZIP32_LIMIT {
+        out.extend(0x0606_4b50_u32.to_le_bytes());
+        out.extend(44_u64.to_le_bytes());
+        out.extend(MADE_BY.to_le_bytes());
+        out.extend(45_u16.to_le_bytes());
+        out.extend([0; 8]); // Disk numbers
+        for value in [count, count, size, start] { out.extend(value.to_le_bytes()); }
+        out.extend(0x0706_4b50_u32.to_le_bytes());
+        out.extend([0; 4]); // Disk number
+        out.extend(end.to_le_bytes());
+        out.extend(1_u32.to_le_bytes());
     }
-}
-
-struct Prepared { entry: Entry, bytes: Vec<u8>, method: u16, crc: u32, uncompressed_size: u64 }
-
-fn prepare(entry: Entry, level: u8) -> Result<Prepared> {
-    let plain = stored_bytes(&entry)?;
-    let crc = crc32fast::hash(&plain);
-    if entry.kind != Kind::File {
-        let uncompressed_size = plain.len() as u64;
-        return Ok(Prepared { entry, bytes: plain, method: METHOD_STORED, crc, uncompressed_size });
-    }
-    let (encoded, report) = deflate::compress_bytes_serial(&plain, level)?;
-    if encoded.len() < plain.len() {
-        Ok(Prepared { entry, bytes: encoded, method: METHOD_DEFLATE, crc: report.crc, uncompressed_size: report.input_len })
-    } else {
-        let uncompressed_size = plain.len() as u64;
-        Ok(Prepared { entry, bytes: plain, method: METHOD_STORED, crc, uncompressed_size })
-    }
-}
-
-fn write_prepared<W: Write>(output: &mut CountingWriter<W>, prepared: Prepared, central: &mut Vec<CentralEntry>) -> Result<()> {
-    let zip64 = may_need_zip64(prepared.uncompressed_size);
-    let local_offset = output.position;
-    write_local_header(output, &prepared.entry, prepared.method, zip64)?;
-    output.write_all(&prepared.bytes)?;
-    write_descriptor(output, prepared.crc, prepared.bytes.len() as u64, prepared.uncompressed_size, zip64)?;
-    central.push(CentralEntry { name: prepared.entry.name, method: prepared.method, crc: prepared.crc, compressed_size: prepared.bytes.len() as u64,
-        uncompressed_size: prepared.uncompressed_size, local_offset, mode: prepared.entry.mode, modified: prepared.entry.modified, zip64 });
-    Ok(())
-}
-
-fn write_large<W: Write>(output: &mut CountingWriter<W>, entry: Entry, options: EncodeOptions, central: &mut Vec<CentralEntry>) -> Result<()> {
-    let zip64 = may_need_zip64(entry.size);
-    let local_offset = output.position;
-    write_local_header(output, &entry, METHOD_DEFLATE, zip64)?;
-    let compressed_start = output.position;
-    let mut source = File::open(&entry.source)?;
-    let report = deflate::compress_to_writer(&mut source, output, options)?;
-    let compressed_size = output.position - compressed_start;
-    write_descriptor(output, report.crc, compressed_size, report.input_len, zip64)?;
-    central.push(CentralEntry { name: entry.name, method: METHOD_DEFLATE, crc: report.crc, compressed_size, uncompressed_size: report.input_len, local_offset,
-        mode: entry.mode, modified: entry.modified, zip64 });
-    Ok(())
-}
-
-fn finish_archive<W: Write>(output: &mut CountingWriter<W>, central: &[CentralEntry]) -> Result<()> {
-    let central_start = output.position;
-    for entry in central { write_central(output, entry)?; }
-    let central_size = output.position - central_start;
-    let zip64 =
-        central.iter().any(|entry| entry.zip64) || central.len() > u16::MAX as usize || central_start > u32::MAX as u64 || central_size > u32::MAX as u64;
-    if zip64 {
-        let zip64_start = output.position;
-        push_u32(output, 0x0606_4b50)?;
-        push_u64(output, 44)?;
-        push_u16(output, (3 << 8) | 45)?;
-        push_u16(output, 45)?;
-        push_u32(output, 0)?;
-        push_u32(output, 0)?;
-        push_u64(output, central.len() as u64)?;
-        push_u64(output, central.len() as u64)?;
-        push_u64(output, central_size)?;
-        push_u64(output, central_start)?;
-        push_u32(output, 0x0706_4b50)?;
-        push_u32(output, 0)?;
-        push_u64(output, zip64_start)?;
-        push_u32(output, 1)?;
-    }
-    push_u32(output, 0x0605_4b50)?;
-    push_u16(output, 0)?;
-    push_u16(output, 0)?;
-    push_u16(output, central.len().min(u16::MAX as usize) as u16)?;
-    push_u16(output, central.len().min(u16::MAX as usize) as u16)?;
-    push_u32(output, central_size.min(u32::MAX as u64) as u32)?;
-    push_u32(output, central_start.min(u32::MAX as u64) as u32)?;
-    push_u16(output, 0)?;
+    out.extend(0x0605_4b50_u32.to_le_bytes());
+    out.extend([0; 4]); // Disk numbers
+    for _ in 0..2 { out.extend((count.min(u16::MAX as u64) as u16).to_le_bytes()); }
+    for value in [size, start] { out.extend((value.min(ZIP32_LIMIT) as u32).to_le_bytes()); }
+    out.extend([0; 2]); // Comment length
+    output.write_all(&out)?;
     output.flush()?;
     Ok(())
 }
@@ -279,33 +211,33 @@ pub fn create_to_writer<W: Write + ?Sized>(inputs: &[PathInput], output: &mut W,
     let mut entries = inputs.iter().map(entry).collect::<Result<Vec<_>>>()?;
     entries.sort_unstable_by(|left, right| left.name.cmp(&right.name));
     for pair in entries.windows(2) { if pair[0].name == pair[1].name { return Err(invalid(format!("duplicate ZIP path {}", pair[0].name))); } }
-    let input_len = entries.iter().map(|entry| entry.size).sum();
     let file_count = entries.iter().filter(|entry| entry.kind == Kind::File).count();
     let threshold = if file_count == 1 { SINGLE_ENTRY_PARALLEL } else { MULTI_ENTRY_PARALLEL };
     let small_reservation = |entry: &Entry| match entry.kind {
         Kind::File => (entry.size as usize).saturating_mul(2).saturating_add(SMALL_WORKING_MEMORY),
         Kind::Directory | Kind::Symlink => entry.size as usize + 1024,
     };
-    let (large, small): (Vec<_>, Vec<_>) = entries.into_iter().partition(|entry| {
+    let (large, small): (Vec<_>, Vec<_>) = entries.iter().partition(|entry| {
         entry.kind == Kind::File && (entry.size >= threshold || entry.size > usize::MAX as u64 || small_reservation(entry) > options.memory_limit)
     });
 
     let mut output = CountingWriter { inner: output, position: 0 };
-    let mut central = Vec::new();
-    for entry in large { write_large(&mut output, entry, options, &mut central)?; }
+    let mut records = Vec::with_capacity(entries.len());
+    for entry in large { records.push(write_streamed(&mut output, entry, options)?); }
     if options.resolved_threads() == 1 || small.len() <= 1 {
-        for entry in small { write_prepared(&mut output, prepare(entry, options.level_or(6))?, &mut central)?; }
+        for entry in small { records.push(write_prepared(&mut output, prepare(entry, options.level_or(6))?)?); }
     } else {
         let pool = ThreadPoolBuilder::new().num_threads(options.resolved_threads()).thread_name(|index| format!("fbz-zip-encode-{index}")).build()
             .map_err(|error| invalid(error.to_string()))?;
-        let jobs: Vec<_> = small.into_iter().enumerate().map(|(key, entry)| Job { key, reservation: small_reservation(&entry), payload: entry }).collect();
+        let jobs: Vec<_> = small.into_iter().enumerate().map(|(key, entry)| Job { key, reservation: small_reservation(entry), payload: entry }).collect();
         run_ordered(
-            &pool, &jobs, PipelineLimits { memory: options.memory_limit, active: options.resolved_threads() },
-            |entry| prepare(entry.clone(), options.level_or(6)), |result| result.as_ref().map_or(0, |prepared| prepared.bytes.capacity()), |results| {
-                for key in 0..jobs.len() { write_prepared(&mut output, results.take(key)??, &mut central)?; }
+            &pool, &jobs, PipelineLimits { memory: options.memory_limit, active: options.resolved_threads() }, |entry| prepare(entry, options.level_or(6)),
+            |result| result.as_ref().map_or(0, |(_, bytes)| bytes.capacity()), |results| {
+                for key in 0..jobs.len() { records.push(write_prepared(&mut output, results.take(key)??)?); }
                 Ok(())
             })?;
     }
-    finish_archive(&mut output, &central)?;
-    Ok(EncodeReport { entries: central.len(), input_len, output_len: output.position })
+    finish_archive(&mut output, &records)?;
+    let input_len = records.iter().map(|record| record.uncompressed).sum();
+    Ok(EncodeReport { entries: records.len(), input_len, output_len: output.position })
 }

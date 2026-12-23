@@ -4,8 +4,9 @@ use crc32fast::Hasher;
 use std::{io, io::Write, sync::OnceLock};
 
 use crate::{
-    DecodeOptions, DecodeProgress, EncodeOptions, Error, OutputSink, Result, WriterSink, deflate::{DISTANCE_BASE, DISTANCE_EXTRA, LENGTH_BASE, LENGTH_EXTRA},
-    deflate_encode, history::extend_match, pipeline::{Job, PipelineLimits, run_staged_ordered}
+    DecodeOptions, DecodeProgress, EncodeOptions, Error, OutputSink, Result, WriterSink, cursor::Cursor,
+    deflate::{DISTANCE_BASE, DISTANCE_EXTRA, LENGTH_BASE, LENGTH_EXTRA}, deflate_encode, history::extend_match,
+    pipeline::{Job, PipelineLimits, run_staged_ordered}
 };
 
 const WINDOW_SIZE: usize = 32 * 1024;
@@ -140,10 +141,8 @@ pub fn decompress_to_sink_with_options_and_progress(
         let stream = DeflateStream { start_byte: header.deflate_start, end_byte: data.len(), member: member_number, decoded_base: decoded_total };
         let decoded = decompress_deflate_stream(data, stream, output, options, &mut progress)?;
         let trailer = (decoded.compressed_end_bit as usize).div_ceil(8);
-        let trailer_end = trailer.checked_add(8).ok_or_else(|| invalid("trailer offset overflow"))?;
-        let trailer_bytes = data.get(trailer..trailer_end).ok_or_else(|| invalid_at(trailer, "truncated member trailer"))?;
-        let expected_crc = u32::from_le_bytes(trailer_bytes[..4].try_into().unwrap());
-        let expected_size = u32::from_le_bytes(trailer_bytes[4..].try_into().unwrap());
+        let mut input = Cursor { data, position: trailer };
+        let (Some(expected_crc), Some(expected_size)) = (input.u32(), input.u32()) else { return Err(invalid_at(trailer, "truncated member trailer")); };
         if decoded.crc != expected_crc {
             return Err(invalid_at(trailer, format!("CRC32 mismatch: expected {expected_crc:08x}, decoded {:08x}", decoded.crc)));
         }
@@ -154,7 +153,7 @@ pub fn decompress_to_sink_with_options_and_progress(
         speculative_total += decoded.speculative_chunks;
         fallback_total += decoded.fallback_chunks;
         blocks.extend(decoded.blocks);
-        position = trailer_end;
+        position = input.position;
         members.push(Member { compressed_start: member_start as u64, deflate_start: header.deflate_start as u64, compressed_end: position as u64,
             decoded_start: decoded_total - decoded.decoded_len, decoded_len: decoded.decoded_len, expected_crc, mtime: header.mtime,
             extra_flags: header.extra_flags, operating_system: header.operating_system, name: header.name, comment: header.comment });
@@ -546,37 +545,32 @@ fn decompress_deflate_parallel_stream(
 }
 
 fn parse_header(data: &[u8], start: usize) -> Result<Header> {
-    let fixed_end = start.checked_add(10).ok_or_else(|| invalid("header offset overflow"))?;
-    let fixed = data.get(start..fixed_end).ok_or_else(|| invalid_at(start, "truncated member header"))?;
-    if fixed[0..2] != [0x1f, 0x8b] { return Err(invalid_at(start, "missing 1f 8b magic")); }
-    if fixed[2] != 8 { return Err(invalid_at(start + 2, format!("unsupported compression method {}", fixed[2]))); }
-    let flags = fixed[3];
+    let mut input = Cursor { data, position: start };
+    let fixed: [u8; 10] = input.array().ok_or_else(|| invalid_at(start, "truncated member header"))?;
+    let [id1, id2, method, flags, .., extra_flags, operating_system] = fixed;
+    if [id1, id2] != [0x1f, 0x8b] { return Err(invalid_at(start, "missing 1f 8b magic")); }
+    if method != 8 { return Err(invalid_at(start + 2, format!("unsupported compression method {method}"))); }
     if flags & 0xe0 != 0 { return Err(invalid_at(start + 3, format!("reserved header flags set: {flags:02x}"))); }
     let mtime = u32::from_le_bytes(fixed[4..8].try_into().unwrap());
-    let mut cursor = fixed_end;
     if flags & 0x04 != 0 {
-        let length_bytes = data.get(cursor..cursor + 2).ok_or_else(|| invalid_at(cursor, "truncated FEXTRA length"))?;
-        let length = u16::from_le_bytes(length_bytes.try_into().unwrap()) as usize;
-        cursor = cursor.checked_add(2 + length).ok_or_else(|| invalid("header offset overflow"))?;
-        if cursor > data.len() { return Err(invalid_at(cursor.saturating_sub(length), "truncated FEXTRA data")); }
+        let length = input.u16().ok_or_else(|| invalid_at(input.position, "truncated FEXTRA length"))?;
+        input.bytes(length.into()).ok_or_else(|| invalid_at(input.position, "truncated FEXTRA data"))?;
     }
-    let name = if flags & 0x08 != 0 { Some(read_zero_terminated(data, &mut cursor, "FNAME")?) } else { None };
-    let comment = if flags & 0x10 != 0 { Some(read_zero_terminated(data, &mut cursor, "FCOMMENT")?) } else { None };
+    let name = if flags & 0x08 != 0 { Some(read_zero_terminated(&mut input, "FNAME")?) } else { None };
+    let comment = if flags & 0x10 != 0 { Some(read_zero_terminated(&mut input, "FCOMMENT")?) } else { None };
     if flags & 0x02 != 0 {
-        let expected_bytes = data.get(cursor..cursor + 2).ok_or_else(|| invalid_at(cursor, "truncated FHCRC"))?;
-        let expected = u16::from_le_bytes(expected_bytes.try_into().unwrap());
-        let actual = crc32(&data[start..cursor]) as u16;
-        if actual != expected { return Err(invalid_at(cursor, format!("header CRC16 mismatch: expected {expected:04x}, decoded {actual:04x}"))); }
-        cursor += 2;
+        let end = input.position;
+        let expected = input.u16().ok_or_else(|| invalid_at(end, "truncated FHCRC"))?;
+        let actual = crc32(&data[start..end]) as u16;
+        if actual != expected { return Err(invalid_at(end, format!("header CRC16 mismatch: expected {expected:04x}, decoded {actual:04x}"))); }
     }
-    Ok(Header { deflate_start: cursor, mtime, extra_flags: fixed[8], operating_system: fixed[9], name, comment })
+    Ok(Header { deflate_start: input.position, mtime, extra_flags, operating_system, name, comment })
 }
 
-fn read_zero_terminated(data: &[u8], cursor: &mut usize, field: &str) -> Result<Vec<u8>> {
-    let rest = data.get(*cursor..).ok_or_else(|| invalid_at(*cursor, format!("truncated {field}")))?;
-    let length = rest.iter().position(|&byte| byte == 0).ok_or_else(|| invalid_at(*cursor, format!("unterminated {field}")))?;
-    let value = rest[..length].to_vec();
-    *cursor = cursor.checked_add(length + 1).ok_or_else(|| invalid("header offset overflow"))?;
+fn read_zero_terminated(input: &mut Cursor<'_>, field: &str) -> Result<Vec<u8>> {
+    let length = input.rest().iter().position(|&byte| byte == 0).ok_or_else(|| invalid_at(input.position, format!("unterminated {field}")))?;
+    let value = input.rest()[..length].to_vec();
+    input.position += length + 1;
     Ok(value)
 }
 
