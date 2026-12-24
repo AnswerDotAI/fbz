@@ -1,16 +1,12 @@
 //! LZ4 frame and block compression/decompression implemented in safe Rust.
 
-use std::io;
-use std::io::ErrorKind;
-use std::{hash::Hasher, io::Write, ops::RangeInclusive};
+use std::{borrow::Cow, hash::Hasher, io::{self, ErrorKind, Write}, ops::RangeInclusive};
 
-use rayon::{ThreadPool, ThreadPoolBuilder};
+use rayon::{ThreadPool, prelude::*};
+use serde::{Serialize, Serializer};
 use twox_hash::XxHash32;
 
-use crate::cursor::Cursor;
-use crate::history::extend_match;
-use crate::pipeline::{Job, PipelineLimits, run_ordered};
-use crate::{DecodeOptions, DecodeProgress, Error, OutputSink, Result, WriterSink};
+use crate::{DecodeOptions, DecodeProgress, Error, OutputSink, Result, WriterSink, cursor::Cursor, history::extend_match, pipeline::thread_pool};
 
 pub use crate::lz4_encode::{EncodeReport, Encoder, compress, compress_to_writer};
 
@@ -26,17 +22,30 @@ const MAX_BATCH_BLOCKS: usize = 64;
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum BlockMode { Independent, Linked }
 
-#[derive(Clone, Debug, PartialEq, Eq)]
-pub struct Frame {
-    pub compressed_start: u64, pub compressed_end: u64, pub decoded_start: u64, pub decoded_len: u64, pub block_max_size: u32, pub block_mode: BlockMode,
-    pub block_checksums: bool, pub content_checksum: bool, pub declared_content_size: Option<u64>, pub first_block: usize, pub block_count: usize
+impl BlockMode { pub fn as_str(self) -> &'static str { match self { Self::Independent => "independent", Self::Linked => "linked" } } }
+
+impl Serialize for BlockMode {
+    fn serialize<S: Serializer>(&self, serializer: S) -> std::result::Result<S::Ok, S::Error> { serializer.serialize_str(self.as_str()) }
 }
 
-#[derive(Clone, Debug, PartialEq, Eq)]
-pub struct Block { pub frame: u32, pub compressed_start: u64, pub compressed_end: u64, pub decoded_start: u64, pub decoded_len: u64, pub stored: bool }
+#[derive(Clone, Debug, PartialEq, Eq, Serialize)]
+pub struct Frame {
+    pub compressed_start: u64, pub compressed_end: u64, pub decoded_start: u64, #[serde(rename = "decoded_bytes")] pub decoded_len: u64,
+    pub block_max_size: u32, pub block_mode: BlockMode, pub block_checksums: bool, pub content_checksum: bool, pub declared_content_size: Option<u64>,
+    pub first_block: usize, pub block_count: usize
+}
 
-#[derive(Clone, Debug, PartialEq, Eq)]
-pub struct Report { pub source_len: u64, pub decoded_len: u64, pub frames: Vec<Frame>, pub blocks: Vec<Block> }
+#[derive(Clone, Debug, PartialEq, Eq, Serialize)]
+pub struct Block {
+    pub frame: u32, pub compressed_start: u64, pub compressed_end: u64, pub decoded_start: u64, #[serde(rename = "decoded_bytes")] pub decoded_len: u64,
+    pub stored: bool
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize)]
+pub struct Report {
+    #[serde(rename = "source_bytes")] pub source_len: u64, #[serde(rename = "decoded_bytes")] pub decoded_len: u64, pub frames: Vec<Frame>,
+    pub blocks: Vec<Block>
+}
 
 #[derive(Debug)]
 struct BlockLayout { data_start: usize, data_end: usize, stored: bool, expected_checksum: Option<u32> }
@@ -103,25 +112,22 @@ fn next_block(input: &mut Cursor<'_>, frame: &FrameHeader) -> Result<Option<Bloc
     Ok(Some(BlockLayout { data_start, data_end, stored, expected_checksum }))
 }
 
-fn read_length(input: &[u8], position: &mut usize, initial: usize) -> Result<usize> {
-    if initial != 15 { return Ok(initial); }
-    let mut length = initial;
+fn read_length(input: &mut Cursor<'_>, initial: u8) -> Result<usize> {
+    let mut length = usize::from(initial);
+    if initial != 15 { return Ok(length); }
     loop {
-        let extra = *input.get(*position).ok_or_else(|| invalid("truncated extended sequence length"))? as usize;
-        *position += 1;
-        length = length.checked_add(extra).ok_or_else(|| invalid("sequence length overflows usize"))?;
+        let [extra] = input.array().ok_or_else(|| invalid("truncated extended sequence length"))?;
+        length += usize::from(extra);
         if extra != 255 { return Ok(length); }
     }
 }
 
 fn copy_match(output: &mut Vec<u8>, dictionary: &[u8], offset: usize, mut length: usize) -> Result<()> {
-    if offset == 0 || offset > dictionary.len() + output.len() {
-        return Err(invalid(format!("match offset {offset} exceeds the available {}-byte history", dictionary.len() + output.len())));
-    }
-    let dictionary_needed = offset.saturating_sub(output.len());
-    if dictionary_needed != 0 {
-        let start = dictionary.len().checked_sub(dictionary_needed).ok_or_else(|| invalid("match offset exceeds the external dictionary"))?;
-        let take = length.min(dictionary_needed);
+    let history = dictionary.len() + output.len();
+    if offset == 0 || offset > history { return Err(invalid(format!("match offset {offset} exceeds the available {history}-byte history"))); }
+    if offset > output.len() {
+        let start = history - offset;
+        let take = length.min(offset - output.len());
         output.extend_from_slice(&dictionary[start..start + take]);
         length -= take;
     }
@@ -131,40 +137,26 @@ fn copy_match(output: &mut Vec<u8>, dictionary: &[u8], offset: usize, mut length
 
 /// Decode one raw LZ4 block using an optional preceding history dictionary.
 pub fn decompress_block(input: &[u8], dictionary: &[u8], max_output: usize) -> Result<Vec<u8>> {
+    let mut input = Cursor { data: input, position: 0 };
     let mut output = Vec::with_capacity(max_output);
-    let mut position = 0;
-    while position < input.len() {
-        let token = input[position];
-        position += 1;
-        let literal_len = read_length(input, &mut position, (token >> 4) as usize)?;
-        let literal_end = position.checked_add(literal_len).filter(|&end| end <= input.len()).ok_or_else(|| invalid("literal run exceeds the block"))?;
-        if output.len().checked_add(literal_len).is_none_or(|length| length > max_output) {
-            return Err(invalid(format!("decoded block exceeds its {max_output}-byte maximum")));
-        }
-        output.extend_from_slice(&input[position..literal_end]);
-        position = literal_end;
-        if position == input.len() { break; }
-        let offset_bytes = input.get(position..position.saturating_add(2)).ok_or_else(|| invalid("truncated match offset"))?;
-        position += 2;
-        let offset = u16::from_le_bytes(offset_bytes.try_into().unwrap()) as usize;
-        let match_len = read_length(input, &mut position, (token & 0x0f) as usize)?.checked_add(4).ok_or_else(|| invalid("match length overflows usize"))?;
-        if output.len().checked_add(match_len).is_none_or(|length| length > max_output) {
-            return Err(invalid(format!("decoded block exceeds its {max_output}-byte maximum")));
-        }
-        copy_match(&mut output, dictionary, offset, match_len)?;
+    let check_room = |output: &Vec<u8>, length| {
+        if length > max_output - output.len() { Err(invalid(format!("decoded block exceeds its {max_output}-byte maximum"))) } else { Ok(()) }
+    };
+    while let Some([token]) = input.array() {
+        let literal_len = read_length(&mut input, token >> 4)?;
+        let literals = input.bytes(literal_len).ok_or_else(|| invalid("literal run exceeds the block"))?;
+        check_room(&output, literal_len)?;
+        output.extend_from_slice(literals);
+        if input.rest().is_empty() { break; }
+        let offset = input.u16().ok_or_else(|| invalid("truncated match offset"))?;
+        let match_len = read_length(&mut input, token & 0x0f)? + 4;
+        check_room(&output, match_len)?;
+        copy_match(&mut output, dictionary, offset.into(), match_len)?;
     }
     Ok(output)
 }
 
-enum DecodedBlock { Stored { start: usize, end: usize }, Decoded(Vec<u8>) }
-
-impl DecodedBlock {
-    fn bytes<'a>(&'a self, source: &'a [u8]) -> &'a [u8] { match self { Self::Stored { start, end } => &source[*start..*end], Self::Decoded(bytes) => bytes } }
-
-    fn retained_bytes(&self) -> usize { match self { Self::Stored { .. } => 0, Self::Decoded(bytes) => bytes.capacity() } }
-}
-
-fn decode_layout_block(data: &[u8], block: &BlockLayout, dictionary: &[u8], max_block_size: usize) -> Result<DecodedBlock> {
+fn decode_layout_block<'a>(data: &'a [u8], block: &BlockLayout, dictionary: &[u8], max_block_size: usize) -> Result<Cow<'a, [u8]>> {
     let encoded = &data[block.data_start..block.data_end];
     if let Some(expected) = block.expected_checksum {
         let actual = xxhash32(encoded);
@@ -172,92 +164,60 @@ fn decode_layout_block(data: &[u8], block: &BlockLayout, dictionary: &[u8], max_
             return Err(invalid(format!("block checksum mismatch at byte {}: expected {expected:08x}, decoded {actual:08x}", block.data_start)));
         }
     }
-    if block.stored { Ok(DecodedBlock::Stored { start: block.data_start, end: block.data_end }) }
-    else { Ok(DecodedBlock::Decoded(decompress_block(encoded, dictionary, max_block_size)?)) }
+    Ok(if block.stored { encoded.into() } else { decompress_block(encoded, dictionary, max_block_size)?.into() })
 }
 
-struct FrameCommitter<'a, S, P> {
-    data: &'a [u8], output: &'a mut S, progress: &'a mut P, hasher: Option<XxHash32>, decoded_base: u64, decoded: u64, frame_number: u32,
-    blocks: &'a mut Vec<Block>
-}
+/// Writes decoded blocks in order and keeps the running totals.
+struct Committer<'a, S, P> { output: &'a mut S, progress: P, hasher: Option<XxHash32>, frame: u32, decoded: u64, blocks: Vec<Block> }
 
-impl<S: OutputSink, P: FnMut(DecodeProgress)> FrameCommitter<'_, S, P> {
-    fn commit(&mut self, layout: &BlockLayout, decoded: DecodedBlock) -> Result<()> {
-        let bytes = decoded.bytes(self.data);
-        if let Some(hasher) = &mut self.hasher { hasher.write(bytes); }
+impl<S: OutputSink, P: FnMut(DecodeProgress)> Committer<'_, S, P> {
+    fn commit(&mut self, layout: &BlockLayout, bytes: Cow<'_, [u8]>) -> Result<()> {
+        if let Some(hasher) = &mut self.hasher { hasher.write(&bytes); }
         let decoded_len = bytes.len() as u64;
-        match decoded {
-            DecodedBlock::Stored { start, end } => self.output.write_borrowed(&self.data[start..end])?,
-            DecodedBlock::Decoded(bytes) => self.output.write_owned_from(bytes, 0)?,
-        }
-        self.blocks.push(Block { frame: self.frame_number, compressed_start: layout.data_start as u64, compressed_end: layout.data_end as u64,
-            decoded_start: self.decoded_base + self.decoded, decoded_len, stored: layout.stored });
-        self.decoded = self.decoded.checked_add(decoded_len).ok_or_else(|| invalid("decoded length overflows u64"))?;
-        (self.progress)(DecodeProgress { compressed_bytes: layout.data_end as u64, decoded_bytes: self.decoded_base + self.decoded });
+        match bytes { Cow::Borrowed(bytes) => self.output.write_borrowed(bytes)?, Cow::Owned(bytes) => self.output.write_owned_from(bytes, 0)? }
+        self.blocks.push(Block { frame: self.frame, compressed_start: layout.data_start as u64, compressed_end: layout.data_end as u64,
+            decoded_start: self.decoded, decoded_len, stored: layout.stored });
+        self.decoded += decoded_len;
+        (self.progress)(DecodeProgress { compressed_bytes: layout.data_end as u64, decoded_bytes: self.decoded });
         Ok(())
     }
 }
 
+/// Decode a frame's blocks in batches: one block at a time when serial, otherwise enough to be worth sharing between threads.
 fn decode_frame<S: OutputSink, P: FnMut(DecodeProgress)>(
-    input: &mut Cursor<'_>, frame: &FrameHeader, options: DecodeOptions, pool: &mut Option<ThreadPool>, committer: &mut FrameCommitter<'_, S, P>
-) -> Result<()> {
+    input: &mut Cursor<'_>, frame: &FrameHeader, options: DecodeOptions, pool: &mut Option<ThreadPool>, committer: &mut Committer<'_, S, P>) -> Result<()> {
     let data = input.data;
-    let threads = if frame.mode == BlockMode::Linked { 1 } else { worker_threads(options) };
-    if threads == 1 {
-        let mut history = if frame.mode == BlockMode::Linked { Vec::with_capacity(WINDOW_SIZE) } else { Vec::new() };
-        loop {
-            check_output(committer.output)?;
-            let Some(block) = next_block(input, frame)? else { return Ok(()) };
-            let decoded = decode_layout_block(data, &block, &history, frame.max_block_size)?;
-            if frame.mode == BlockMode::Linked { update_history(&mut history, decoded.bytes(data)); }
-            committer.commit(&block, decoded)?;
-        }
-    }
-
-    let mut ended = false;
-    while !ended {
+    let linked = frame.mode == BlockMode::Linked;
+    let threads = if linked { 1 } else { worker_threads(options).min(options.memory_limit / frame.max_block_size) };
+    let mut history = Vec::new();
+    let mut end = None;
+    while end.is_none() {
         check_output(committer.output)?;
-        let mut jobs = Vec::new();
-        let mut estimated_work = 0_usize;
-        let mut parse_error = None;
-        while jobs.len() < MAX_BATCH_BLOCKS && (jobs.len() < threads || estimated_work < MIN_PARALLEL_INPUT) {
+        let (mut blocks, mut work) = (Vec::new(), 0);
+        while end.is_none() && blocks.len() < MAX_BATCH_BLOCKS && (blocks.len() < threads || threads > 1 && work < MIN_PARALLEL_INPUT) {
             match next_block(input, frame) {
                 Ok(Some(block)) => {
-                    let reservation = if block.stored { 0 } else { frame.max_block_size };
-                    estimated_work += if block.stored && block.expected_checksum.is_some() { block.data_end - block.data_start } else { reservation };
-                    jobs.push(Job { key: jobs.len(), reservation, payload: block });
+                    // Copying a stored block with no checksum isn't worth sharing.
+                    if !block.stored { work += frame.max_block_size; }
+                    else if block.expected_checksum.is_some() { work += block.data_end - block.data_start; }
+                    blocks.push(block);
                 }
-                Ok(None) => { ended = true; break; }
-                Err(error) => {
-                    parse_error = Some(error);
-                    ended = true;
-                    break;
-                }
+                // Emit the blocks before an error, then report it.
+                stop => end = Some(stop.map(drop)),
             }
         }
-        if jobs.len() < 2 || estimated_work < MIN_PARALLEL_INPUT {
-            for job in jobs {
-                let decoded = decode_layout_block(data, &job.payload, &[], frame.max_block_size)?;
-                committer.commit(&job.payload, decoded)?;
-            }
-        } else {
-            if pool.is_none() {
-                *pool = Some(
-                    ThreadPoolBuilder::new().num_threads(threads).thread_name(|index| format!("fbz-lz4-{index}")).build()
-                        .map_err(|error| invalid(error.to_string()))?);
-            }
-            let pool = pool.as_ref().unwrap();
-            run_ordered(
-                pool, &jobs, PipelineLimits { memory: options.memory_limit, active: threads.saturating_add(2) },
-                |block| decode_layout_block(data, block, &[], frame.max_block_size), |result| result.as_ref().map_or(0, DecodedBlock::retained_bytes),
-                |results| {
-                    for job in &jobs { committer.commit(&job.payload, results.take(job.key)??)?; }
-                    Ok(())
-                })?;
+        let decode = |block| decode_layout_block(data, block, &history, frame.max_block_size);
+        let decoded: Vec<_> = if blocks.len() < 2 || work < MIN_PARALLEL_INPUT { blocks.iter().map(decode).collect() } else {
+            if pool.is_none() { *pool = Some(thread_pool(threads, "fbz-lz4")?); }
+            pool.as_ref().unwrap().install(|| blocks.par_iter().map(decode).collect())
+        };
+        for (block, bytes) in blocks.iter().zip(decoded) {
+            let bytes = bytes?;
+            if linked { update_history(&mut history, &bytes); }
+            committer.commit(block, bytes)?;
         }
-        if let Some(error) = parse_error { return Err(error); }
     }
-    Ok(())
+    end.unwrap()
 }
 
 fn update_history(history: &mut Vec<u8>, bytes: &[u8]) {
@@ -299,15 +259,14 @@ pub fn decompress_to_writer_with_options_and_progress(
 
 #[doc(hidden)]
 pub fn decompress_to_sink_with_options_and_progress<S: OutputSink, P: FnMut(DecodeProgress)>(
-    data: &[u8], output: &mut S, options: DecodeOptions, mut progress: P) -> Result<Report> {
+    data: &[u8], output: &mut S, options: DecodeOptions, progress: P) -> Result<Report> {
     let options = options.validate()?;
     let mut frames = Vec::new();
-    let mut blocks = Vec::new();
-    let mut decoded_total = 0_u64;
+    let mut committer = Committer { output, progress, hasher: None, frame: 0, decoded: 0, blocks: Vec::new() };
     let mut input = Cursor { data, position: 0 };
     let mut pool = None;
     while !input.rest().is_empty() {
-        check_output(output)?;
+        check_output(committer.output)?;
         let start = input.position;
         let magic = read_u32(&mut input, "frame magic")?;
         if SKIPPABLE_MAGIC.contains(&magic) {
@@ -317,32 +276,28 @@ pub fn decompress_to_sink_with_options_and_progress<S: OutputSink, P: FnMut(Deco
         }
         if magic == LEGACY_MAGIC { return Err(invalid("legacy LZ4 frames are not supported")); }
         if magic != FRAME_MAGIC { return Err(invalid(format!("wrong magic {magic:08x} at byte {start}"))); }
-        let frame_number = frames.len();
         let frame = parse_frame_header(&mut input)?;
-        let first_block = blocks.len();
-        let decoded_len = {
-            let mut committer = FrameCommitter { data, output, progress: &mut progress, hasher: frame.content_checksum.then(|| XxHash32::with_seed(0)),
-                decoded_base: decoded_total, decoded: 0, frame_number: u32::try_from(frame_number).map_err(|_| invalid("too many frames"))?, blocks: &mut blocks
-            };
-            decode_frame(&mut input, &frame, options, &mut pool, &mut committer)?;
-            if let Some(expected) = frame.content_size && committer.decoded != expected {
-                return Err(invalid(format!("content size mismatch: expected {expected}, decoded {}", committer.decoded)));
-            }
-            if frame.content_checksum {
-                let expected = read_u32(&mut input, "content checksum")?;
-                let actual = committer.hasher.take().unwrap().finish() as u32;
-                if actual != expected { return Err(invalid(format!("content checksum mismatch: expected {expected:08x}, decoded {actual:08x}"))); }
-            }
-            committer.decoded
-        };
-        decoded_total = decoded_total.checked_add(decoded_len).ok_or_else(|| invalid("decoded length overflows u64"))?;
-        frames.push(Frame { compressed_start: start as u64, compressed_end: input.position as u64, decoded_start: decoded_total - decoded_len, decoded_len,
+        let (first_block, decoded_start) = (committer.blocks.len(), committer.decoded);
+        committer.frame = frames.len() as u32;
+        committer.hasher = frame.content_checksum.then(|| XxHash32::with_seed(0));
+        decode_frame(&mut input, &frame, options, &mut pool, &mut committer)?;
+        let decoded_len = committer.decoded - decoded_start;
+        if let Some(expected) = frame.content_size && decoded_len != expected {
+            return Err(invalid(format!("content size mismatch: expected {expected}, decoded {decoded_len}")));
+        }
+        if let Some(hasher) = committer.hasher.take() {
+            let expected = read_u32(&mut input, "content checksum")?;
+            let actual = hasher.finish() as u32;
+            if actual != expected { return Err(invalid(format!("content checksum mismatch: expected {expected:08x}, decoded {actual:08x}"))); }
+        }
+        frames.push(Frame { compressed_start: start as u64, compressed_end: input.position as u64, decoded_start, decoded_len,
             block_max_size: frame.max_block_size as u32, block_mode: frame.mode, block_checksums: frame.block_checksums,
-            content_checksum: frame.content_checksum, declared_content_size: frame.content_size, first_block, block_count: blocks.len() - first_block });
-        progress(DecodeProgress { compressed_bytes: input.position as u64, decoded_bytes: decoded_total });
+            content_checksum: frame.content_checksum, declared_content_size: frame.content_size, first_block, block_count: committer.blocks.len() - first_block
+        });
+        (committer.progress)(DecodeProgress { compressed_bytes: input.position as u64, decoded_bytes: committer.decoded });
     }
     if frames.is_empty() { return Err(invalid("input contains no LZ4 frames")); }
-    output.flush()?;
-    progress(DecodeProgress { compressed_bytes: data.len() as u64, decoded_bytes: decoded_total });
-    Ok(Report { source_len: data.len() as u64, decoded_len: decoded_total, frames, blocks })
+    committer.output.flush()?;
+    (committer.progress)(DecodeProgress { compressed_bytes: data.len() as u64, decoded_bytes: committer.decoded });
+    Ok(Report { source_len: data.len() as u64, decoded_len: committer.decoded, frames, blocks: committer.blocks })
 }

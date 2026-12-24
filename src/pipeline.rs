@@ -5,6 +5,11 @@ use rayon::{ThreadPool, ThreadPoolBuilder};
 
 use crate::{Error, Result};
 
+pub(crate) fn thread_pool(threads: usize, name: &'static str) -> Result<ThreadPool> {
+    ThreadPoolBuilder::new().num_threads(threads).thread_name(move |index| format!("{name}-{index}")).build()
+        .map_err(|error| Error::InvalidConfiguration(error.to_string()))
+}
+
 pub(crate) struct Job<T> { pub key: usize, pub reservation: usize, pub payload: T }
 
 pub(crate) struct PipelineLimits { pub memory: usize, pub active: usize }
@@ -70,12 +75,17 @@ fn execute_job<T, O>(
 pub(crate) struct OrderedResults<'a, T> { receiver: mpsc::Receiver<Message<T>>, ready: HashMap<usize, (usize, T)>, budget: &'a Budget }
 
 impl<T> OrderedResults<'_, T> {
-    pub fn take(&mut self, key: usize) -> Result<T> {
-        while !self.ready.contains_key(&key) {
-            let (received_key, retained, value) = self.receiver.recv().map_err(|_| Error::InvalidConfiguration("parallel decoder stopped early".into()))?;
-            self.ready.insert(received_key, (retained, value));
+    /// The result for `key` and the memory it holds, once it arrives.
+    fn receive(&mut self, key: usize) -> Result<(usize, T)> {
+        loop {
+            if let Some(result) = self.ready.remove(&key) { return Ok(result); }
+            let (key, retained, value) = self.receiver.recv().map_err(|_| Error::InvalidConfiguration("parallel decoder stopped early".into()))?;
+            self.ready.insert(key, (retained, value));
         }
-        let (retained, value) = self.ready.remove(&key).unwrap();
+    }
+
+    pub fn take(&mut self, key: usize) -> Result<T> {
+        let (retained, value) = self.receive(key)?;
         self.budget.retire(retained);
         Ok(value)
     }
@@ -141,15 +151,7 @@ pub(crate) struct StagedResults<'a, O, S, Q> {
 }
 
 impl<'a, O, S, Q> StagedResults<'a, O, S, Q> {
-    pub fn take_primary(&mut self, key: usize) -> Result<(Lease, O)> {
-        while !self.primary.ready.contains_key(&key) {
-            let (received_key, retained, value) =
-                self.primary.receiver.recv().map_err(|_| Error::InvalidConfiguration("parallel decoder stopped early".into()))?;
-            self.primary.ready.insert(received_key, (retained, value));
-        }
-        let (retained, value) = self.primary.ready.remove(&key).unwrap();
-        Ok((Lease { retained }, value))
-    }
+    pub fn take_primary(&mut self, key: usize) -> Result<(Lease, O)> { let (retained, value) = self.primary.receive(key)?; Ok((Lease { retained }, value)) }
 
     pub fn retire(&self, lease: Lease) { self.primary.budget.retire(lease.retained); }
 
@@ -231,8 +233,7 @@ pub(crate) struct StreamingOrdered<T> {
 impl<T: Send + 'static> StreamingOrdered<T> {
     pub fn new(threads: usize, memory_limit: usize, thread_name: &'static str) -> Result<Self> {
         let max_active = threads.max(1);
-        let pool = ThreadPoolBuilder::new().num_threads(max_active).thread_name(move |index| format!("{thread_name}-{index}")).build()
-            .map_err(|error| Error::InvalidConfiguration(error.to_string()))?;
+        let pool = thread_pool(max_active, thread_name)?;
         let (sender, receiver) = mpsc::channel();
         Ok(Self { pool, sender, receiver, ready: HashMap::new(), next_submit: 0, next_take: 0, reserved: 0, active: 0, max_active, memory_limit,
             cancelled: Arc::new(AtomicBool::new(false)) })

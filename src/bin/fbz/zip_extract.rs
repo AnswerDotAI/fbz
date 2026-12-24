@@ -9,6 +9,7 @@ use std::{
 
 use fbz::{DecodeOptions, DecodeProgress, Error, OutputSink, Result, WriterSink, deflate, gzip};
 use rayon::prelude::*;
+use serde::Serialize;
 use zip::{CompressionMethod, ZipArchive, extra_fields::ExtraField};
 
 use super::archive_extract;
@@ -19,14 +20,18 @@ const SINGLE_ENTRY_INTRA_THRESHOLD: u64 = 16 * 1024 * 1024;
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum EntryKind { File, Directory, Symlink }
 
-#[derive(Clone, Debug)]
+#[derive(Clone, Debug, Serialize)]
 pub(super) struct Entry {
-    pub path: PathBuf, pub compression_method: u16, pub compressed_size: u64, pub decoded_size: u64, pub crc: u32, method: CompressionMethod, data_start: usize,
-    data_end: usize, mode: Option<u32>, modified: Option<SystemTime>, kind: EntryKind
+    pub path: PathBuf, pub compression_method: u16, #[serde(rename = "compressed_bytes")] pub compressed_size: u64,
+    #[serde(rename = "decoded_bytes")] pub decoded_size: u64, #[serde(rename = "expected_crc")] pub crc: u32, #[serde(skip)] method: CompressionMethod,
+    #[serde(skip)] data_start: usize, #[serde(skip)] data_end: usize, #[serde(skip)] mode: Option<u32>, #[serde(skip)] modified: Option<SystemTime>,
+    #[serde(skip)] kind: EntryKind
 }
 
-#[derive(Clone, Debug)]
-pub(super) struct Report { pub source_len: u64, pub decoded_len: u64, pub entries: Vec<Entry> }
+#[derive(Clone, Debug, Serialize)]
+pub(super) struct Report {
+    #[serde(rename = "source_bytes")] pub source_len: u64, #[serde(rename = "decoded_bytes")] pub decoded_len: u64, pub entries: Vec<Entry>
+}
 
 fn invalid(message: impl Into<String>) -> Error { Error::InvalidZip(message.into()) }
 

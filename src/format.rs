@@ -1,7 +1,7 @@
 use io::ErrorKind;
 use std::io;
 
-use crate::{BitReader, Error, Result};
+use crate::{Error, Result, decoder::Bits};
 use rayon::{ThreadPool, prelude::*};
 
 pub const BLOCK_MAGIC: u64 = 0x3141_5926_5359;
@@ -30,14 +30,9 @@ pub struct ScanResult { pub streams: Vec<StreamHeaderCandidate>, pub blocks: Vec
 
 pub fn scan(data: &[u8]) -> Result<ScanResult> { if !is_stream_header(data, 0) { return Err(Error::InvalidStreamHeader); } Ok(scan_range(data, 0, data.len())) }
 
-pub(crate) fn scan_with_pool(data: &[u8], pool: Option<&ThreadPool>, mut cancelled: impl FnMut() -> bool) -> Result<ScanResult> {
+pub(crate) fn scan_with_pool(data: &[u8], pool: &ThreadPool, mut cancelled: impl FnMut() -> bool) -> Result<ScanResult> {
     if !is_stream_header(data, 0) { return Err(Error::InvalidStreamHeader); }
     let cancellation_error = || Error::Io(io::Error::new(ErrorKind::BrokenPipe, "output reader stopped reading"));
-    if cancelled() { return Err(cancellation_error()); }
-    let Some(pool) = pool.filter(|_| data.len() > SCAN_CHUNK) else {
-        let result = scan_range(data, 0, data.len());
-        return if cancelled() { Err(cancellation_error()) } else { Ok(result) };
-    };
     let chunks = data.len().div_ceil(SCAN_CHUNK);
     let mut result = ScanResult { streams: Vec::new(), blocks: Vec::new(), stream_ends: Vec::new() };
     let wave = pool.current_num_threads().max(1);
@@ -72,8 +67,8 @@ fn scan_range(data: &[u8], start: usize, end: usize) -> ScanResult {
             let marker = (window >> (8 - shift)) & MAGIC_MASK;
             let bit_offset = byte_offset as u64 * 8 + u64::from(shift);
             if marker == BLOCK_MAGIC {
-                if let Some(block) = parse_block(data, bit_offset) { blocks.push(block); }
-            } else if marker == END_MAGIC && let Some(end) = parse_end(data, bit_offset) { stream_ends.push(end); }
+                if let Ok(block) = parse_block(data, bit_offset) { blocks.push(block); }
+            } else if marker == END_MAGIC && let Ok(end) = parse_end(data, bit_offset) { stream_ends.push(end); }
         }
         window = ((window << 8) & WINDOW_MASK) | u64::from(byte_at(data, byte_offset + 7));
     }
@@ -101,13 +96,11 @@ fn byte_at(data: &[u8], offset: usize) -> u8 { data.get(offset).copied().unwrap_
 
 fn is_stream_header(data: &[u8], offset: usize) -> bool { data.get(offset..offset + 3) == Some(b"BZh") && matches!(data.get(offset + 3), Some(b'1'..=b'9')) }
 
-fn parse_block(data: &[u8], bit_offset: u64) -> Option<BlockCandidate> {
-    let mut reader = BitReader::at(data, bit_offset + u64::from(MAGIC_BITS)).ok()?;
-    Some(BlockCandidate { bit_offset, expected_crc: reader.read_bits(32).ok()? as u32, randomized: reader.read_bit().ok()?,
-        orig_ptr: reader.read_bits(24).ok()? as u32 })
+fn parse_block(data: &[u8], bit_offset: u64) -> Result<BlockCandidate> {
+    let mut bits = Bits::at(data, bit_offset + u64::from(MAGIC_BITS))?;
+    Ok(BlockCandidate { bit_offset, expected_crc: bits.read(32)?, randomized: bits.bit()?, orig_ptr: bits.read(24)? })
 }
 
-fn parse_end(data: &[u8], bit_offset: u64) -> Option<EndCandidate> {
-    let mut reader = BitReader::at(data, bit_offset + u64::from(MAGIC_BITS)).ok()?;
-    Some(EndCandidate { bit_offset, expected_stream_crc: reader.read_bits(32).ok()? as u32 })
+fn parse_end(data: &[u8], bit_offset: u64) -> Result<EndCandidate> {
+    Ok(EndCandidate { bit_offset, expected_stream_crc: Bits::at(data, bit_offset + u64::from(MAGIC_BITS))?.read(32)? })
 }

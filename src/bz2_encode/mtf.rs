@@ -8,6 +8,8 @@
 
 use std::vec::Vec;
 
+use crate::decoder::move_to_front;
+
 pub const RUNA: u16 = 0;
 pub const RUNB: u16 = 1;
 
@@ -46,8 +48,7 @@ pub fn encode(block: &[u8]) -> Symbols {
         let idx = mtf.iter().position(|&m| m == b).expect("byte not in use");
         if idx == 0 { zeros += 1; continue; }
         flush_zero_run(&mut syms, &mut zeros);
-        mtf.copy_within(0..idx, 1);
-        mtf[0] = b;
+        move_to_front(&mut mtf, idx);
         syms.push(idx as u16 + 1);
     }
     flush_zero_run(&mut syms, &mut zeros);

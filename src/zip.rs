@@ -4,9 +4,7 @@ use fs::{File, Metadata};
 use std::path::Component;
 use std::{fs, io::{self, Write}, path::{Path, PathBuf}, time::UNIX_EPOCH};
 
-use rayon::ThreadPoolBuilder;
-
-use crate::{EncodeOptions, Error, Result, deflate, pipeline::{Job, PipelineLimits, run_ordered}};
+use crate::{EncodeOptions, Error, Result, deflate, pipeline::{Job, PipelineLimits, run_ordered, thread_pool}};
 
 const UTF8_NAME: u16 = 0x0800;
 const DATA_DESCRIPTOR: u16 = 0x0008;
@@ -227,8 +225,7 @@ pub fn create_to_writer<W: Write + ?Sized>(inputs: &[PathInput], output: &mut W,
     if options.resolved_threads() == 1 || small.len() <= 1 {
         for entry in small { records.push(write_prepared(&mut output, prepare(entry, options.level_or(6))?)?); }
     } else {
-        let pool = ThreadPoolBuilder::new().num_threads(options.resolved_threads()).thread_name(|index| format!("fbz-zip-encode-{index}")).build()
-            .map_err(|error| invalid(error.to_string()))?;
+        let pool = thread_pool(options.resolved_threads(), "fbz-zip-encode")?;
         let jobs: Vec<_> = small.into_iter().enumerate().map(|(key, entry)| Job { key, reservation: small_reservation(entry), payload: entry }).collect();
         run_ordered(
             &pool, &jobs, PipelineLimits { memory: options.memory_limit, active: options.resolved_threads() }, |entry| prepare(entry, options.level_or(6)),

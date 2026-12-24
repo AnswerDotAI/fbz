@@ -1,9 +1,10 @@
-use std::{cmp::Reverse, collections::BinaryHeap, io::{self, Read, Write}, mem};
+use std::{io::{self, Read, Write}, mem};
 
 use crc32fast::Hasher;
 
 use crate::{
-    EncodeOptions, Error, Result, deflate::{DISTANCE_BASE, DISTANCE_EXTRA, LENGTH_BASE, LENGTH_EXTRA}, matchfinder::HashChain, pipeline::StreamingOrdered
+    EncodeOptions, Error, Result, deflate::{DISTANCE_BASE, DISTANCE_EXTRA, LENGTH_BASE, LENGTH_EXTRA}, huffman::{canonical_codes, code_lengths},
+    matchfinder::HashChain, pipeline::StreamingOrdered
 };
 
 const WINDOW_SIZE: usize = 32 * 1024;
@@ -134,35 +135,6 @@ fn encode_fixed(tokens: &[Token], input_len: usize) -> Vec<u8> {
     output.finish_aligned()
 }
 
-fn huffman_lengths(frequencies: &[u32], max_bits: u8) -> Vec<u8> {
-    let mut scaled = frequencies.to_vec();
-    loop {
-        let mut heap = BinaryHeap::new();
-        let mut children = vec![None; scaled.len()];
-        for (symbol, &frequency) in scaled.iter().enumerate() { if frequency != 0 { heap.push(Reverse((u64::from(frequency), symbol))); } }
-        debug_assert!(heap.len() >= 2);
-        while heap.len() > 1 {
-            let Reverse((left_frequency, left)) = heap.pop().unwrap();
-            let Reverse((right_frequency, right)) = heap.pop().unwrap();
-            let node = children.len();
-            children.push(Some((left, right)));
-            heap.push(Reverse((left_frequency + right_frequency, node)));
-        }
-        let root = heap.pop().unwrap().0.1;
-        let mut lengths = vec![0_u8; scaled.len()];
-        let mut stack = vec![(root, 0_u8)];
-        while let Some((node, depth)) = stack.pop() {
-            if node < scaled.len() { lengths[node] = depth.max(1); } else {
-                let (left, right) = children[node].unwrap();
-                stack.push((left, depth + 1));
-                stack.push((right, depth + 1));
-            }
-        }
-        if lengths.iter().copied().max().unwrap_or(0) <= max_bits { return lengths; }
-        for frequency in &mut scaled { if *frequency != 0 { *frequency = frequency.div_ceil(2); } }
-    }
-}
-
 fn ensure_two(frequencies: &mut [u32]) {
     let active: Vec<_> = frequencies.iter().enumerate().filter_map(|(symbol, &frequency)| (frequency != 0).then_some(symbol)).collect();
     if active.len() >= 2 { return; }
@@ -175,22 +147,9 @@ fn ensure_two(frequencies: &mut [u32]) {
     frequencies[other] = 1;
 }
 
-fn huffman_codes(lengths: &[u8], max_bits: u8) -> Vec<u16> {
-    let mut counts = vec![0_u16; max_bits as usize + 1];
-    for &length in lengths { if length != 0 { counts[length as usize] += 1; } }
-    let mut next = vec![0_u16; counts.len()];
-    let mut code = 0_u16;
-    for bits in 1..counts.len() {
-        code = (code + counts[bits - 1]) << 1;
-        next[bits] = code;
-    }
-    lengths.iter().map(|&length| {
-        if length == 0 { 0 } else {
-            let code = next[length as usize];
-            next[length as usize] += 1;
-            reverse_code(code, length)
-        }
-    }).collect()
+/// DEFLATE writes each code from its highest bit, into bytes that fill from their lowest.
+fn huffman_codes(lengths: &[u8]) -> Vec<u16> {
+    canonical_codes(lengths).into_iter().zip(lengths).map(|(code, &length)| if length == 0 { 0 } else { reverse_code(code as u16, length) }).collect()
 }
 
 fn frequencies(tokens: &[Token]) -> ([u32; 286], [u32; 30]) {
@@ -219,19 +178,19 @@ fn write_code(output: &mut BitWriter, symbol: usize, codes: &[u16], lengths: &[u
 
 fn encode_dynamic(tokens: &[Token], input_len: usize) -> Vec<u8> {
     let (literal_frequencies, distance_frequencies) = frequencies(tokens);
-    let literal_lengths = huffman_lengths(&literal_frequencies, 15);
-    let distance_lengths = huffman_lengths(&distance_frequencies, 15);
+    let literal_lengths = code_lengths(&literal_frequencies, 15);
+    let distance_lengths = code_lengths(&distance_frequencies, 15);
     let literal_count = literal_lengths.iter().rposition(|&length| length != 0).unwrap().max(256) + 1;
     let distance_count = distance_lengths.iter().rposition(|&length| length != 0).unwrap() + 1;
     let all_lengths: Vec<_> = literal_lengths[..literal_count].iter().chain(&distance_lengths[..distance_count]).copied().collect();
     let mut code_length_frequencies = [0_u32; 19];
     for &length in &all_lengths { code_length_frequencies[length as usize] += 1; }
     ensure_two(&mut code_length_frequencies);
-    let code_length_lengths = huffman_lengths(&code_length_frequencies, 7);
+    let code_length_lengths = code_lengths(&code_length_frequencies, 7);
     let code_length_count = CODE_LENGTH_ORDER.iter().rposition(|&symbol| code_length_lengths[symbol] != 0).unwrap().max(3) + 1;
-    let literal_codes = huffman_codes(&literal_lengths, 15);
-    let distance_codes = huffman_codes(&distance_lengths, 15);
-    let code_length_codes = huffman_codes(&code_length_lengths, 7);
+    let literal_codes = huffman_codes(&literal_lengths);
+    let distance_codes = huffman_codes(&distance_lengths);
+    let code_length_codes = huffman_codes(&code_length_lengths);
 
     let mut output = BitWriter::new(input_len / 2);
     output.write_bits(0b100, 3);

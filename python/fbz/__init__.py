@@ -9,7 +9,7 @@ assert test(compressed) is None
 assert scan(compress(b"hello", "bzip2")).blocks[0].bit_offset == 32
 ```
 
-Corrupt compressed data or failed checksum validation raises `BadCompressedFile`, invalid formats or index options raise `ValueError`, mismatched in-memory/path index combinations raise `TypeError`, and I/O failures raise `OSError`.
+Corrupt compressed data or failed checksum validation raises `BadCompressedFile`, invalid formats or indexes raise `ValueError`, and I/O failures raise `OSError`.
 """
 # - title: Python API
 
@@ -17,7 +17,7 @@ import io, os
 from pathlib import Path
 from typing import Literal, NamedTuple
 
-from ._core import DEFAULT_CACHE_LIMIT, DEFAULT_MEMORY_LIMIT, _IndexedReader, _Reader, __version__, _compress, _decompress, _scan, _test_bytes, _test_path
+from ._core import DEFAULT_CACHE_LIMIT, DEFAULT_MEMORY_LIMIT, _IndexedReader, _Reader, __version__, _compress, _decompress, _scan, _test
 
 __all__ = [
     "__version__", "DEFAULT_MEMORY_LIMIT", "DEFAULT_CACHE_LIMIT",
@@ -29,6 +29,8 @@ __all__ = [
 ]
 
 Format = Literal["bzip2", "gzip", "lz4"]
+
+def _source(x): return bytes(x) if isinstance(x, memoryview) else x
 
 
 """## One-shot compression, decompression, and validation
@@ -68,8 +70,7 @@ def test(
     memory_limit: int = DEFAULT_MEMORY_LIMIT, # Byte budget for scheduled in-flight work
 ) -> None:
     "Fully decode and validate a bzip2, gzip, or LZ4 `source`, returning `None` on success."
-    if isinstance(source, (bytes, bytearray, memoryview)): _test_bytes(bytes(source), format, threads, memory_limit)
-    else: _test_path(os.fspath(source), format, threads, memory_limit)
+    _test(_source(source), format, threads, memory_limit)
 
 
 """## Streaming reads
@@ -108,7 +109,7 @@ class Reader(io.RawIOBase):
         memory_limit: int = DEFAULT_MEMORY_LIMIT, # Byte budget for scheduled in-flight work
     ):
         super().__init__()
-        self._reader = _Reader.from_path(os.fspath(path), format, threads, memory_limit)
+        self._reader = _Reader(path, format, threads, memory_limit)
 
     def readable(self) -> bool:
         "Return `True` (streams are readable)."
@@ -177,19 +178,12 @@ class IndexedBzip2File(io.RawIOBase):
         source: str | os.PathLike | bytes,  # Bzip2 path (memory-mapped) or bytes-like source
         *,
         threads: int = 0,                   # Worker thread count (`0` picks automatically)
-        index: str | os.PathLike | bytes | None = None, # Saved index path or bytes (in-memory index requires bytes source)
+        index: str | os.PathLike | bytes | None = None, # Saved index path or bytes matching `source`
         memory_limit: int = DEFAULT_MEMORY_LIMIT, # Byte budget for scheduled in-flight work
         cache_limit: int = DEFAULT_CACHE_LIMIT,   # Byte budget for cached decoded blocks (default 64 MiB)
     ):
         super().__init__()
-        if isinstance(source, (bytes, bytearray, memoryview)):
-            if index is not None and not isinstance(index, (bytes, bytearray, memoryview)): index = Path(index).read_bytes()
-            self._reader = _IndexedReader.from_bytes(bytes(source), threads, memory_limit, index, cache_limit)
-        else:
-            if index is not None and isinstance(index, (bytes, bytearray, memoryview)):
-                raise TypeError("an in-memory index requires an in-memory bzip2 source")
-            index_path = None if index is None else os.fspath(index)
-            self._reader = _IndexedReader.from_path(os.fspath(source), threads, memory_limit, index_path, cache_limit)
+        self._reader = _IndexedReader(_source(source), threads, memory_limit, _source(index), cache_limit)
 
     def readable(self) -> bool:
         "Return `True` (indexed streams are readable)."

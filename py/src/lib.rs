@@ -1,22 +1,16 @@
-use fbz::{DecodeFormat, DecodeOptions, EncodeFormat, Error, IndexedReader, Reader, Source};
-use std::io;
-use std::io::ErrorKind;
-use std::path::Path;
-use std::{io::{Read, Seek, SeekFrom}, sync::Mutex};
+use std::{io::{self, ErrorKind, Read, Seek, SeekFrom}, path::PathBuf, sync::Mutex};
 
-use pyo3::{buffer::PyBuffer, create_exception, exceptions::{PyOSError, PyTypeError, PyValueError}, prelude::*, types::PyBytes};
+use fbz::{DecodeFormat, DecodeOptions, EncodeFormat, EncodeOptions, Error, Index, IndexedReader, Reader, Source};
+use pyo3::{buffer::PyBuffer, create_exception, exceptions::{PyOSError, PyTypeError, PyValueError}, prelude::*, pybacked::PyBackedBytes};
 
 create_exception!(fbz, BadCompressedFile, PyOSError, "Raised when compressed input or stream checksum validation fails.");
 
-fn decode_format(format: Option<&str>) -> PyResult<DecodeFormat> {
-    match format {
-        None | Some("auto") => Ok(DecodeFormat::Auto), Some("bzip2") => Ok(DecodeFormat::Bzip2), Some("gzip") => Ok(DecodeFormat::Gzip),
-        Some("lz4") => Ok(DecodeFormat::Lz4), Some(_) => Err(PyValueError::new_err("format must be 'bzip2', 'gzip', 'lz4', or None"))
-    }
-}
-
 fn decode_options(format: Option<&str>, threads: usize, memory_limit: usize) -> PyResult<DecodeOptions> {
-    Ok(DecodeOptions { format: decode_format(format)?, threads, memory_limit })
+    let format = match format {
+        None | Some("auto") => DecodeFormat::Auto, Some("bzip2") => DecodeFormat::Bzip2, Some("gzip") => DecodeFormat::Gzip, Some("lz4") => DecodeFormat::Lz4,
+        Some(_) => return Err(PyValueError::new_err("format must be 'bzip2', 'gzip', 'lz4', or None"))
+    };
+    Ok(DecodeOptions { format, threads, memory_limit })
 }
 
 fn python_error(error: Error) -> PyErr {
@@ -34,6 +28,14 @@ fn python_read_error(error: io::Error) -> PyErr {
     }
 }
 
+/// `bytes`, or the path of a file to map into memory.
+#[derive(FromPyObject)]
+enum Input { #[pyo3(transparent)] Bytes(PyBackedBytes), #[pyo3(transparent)] Path(PathBuf) }
+
+impl Input {
+    fn open(self) -> io::Result<Source> { match self { Self::Bytes(data) => Ok(Source::from_bytes(data.to_vec())), Self::Path(path) => Source::open(path) } }
+}
+
 #[pyfunction(name = "_scan")]
 #[allow(clippy::type_complexity)]
 fn py_scan(data: &[u8]) -> PyResult<(Vec<(u64, u8)>, Vec<(u64, u32, bool, u32)>, Vec<(u64, u32)>)> {
@@ -49,80 +51,63 @@ fn py_scan(data: &[u8]) -> PyResult<(Vec<(u64, u8)>, Vec<(u64, u32, bool, u32)>,
 fn py_bz2_crc32(data: &[u8]) -> u32 { fbz::bz2_crc32(data) }
 
 #[pyfunction(name = "_decompress")]
-fn py_decompress(py: Python<'_>, data: &[u8], format: Option<&str>, threads: usize, memory_limit: usize) -> PyResult<Py<PyBytes>> {
+fn py_decompress(py: Python<'_>, data: &[u8], format: Option<&str>, threads: usize, memory_limit: usize) -> PyResult<Vec<u8>> {
     let options = decode_options(format, threads, memory_limit)?;
-    let data = data.to_vec();
-    let output = py.detach(move || fbz::decompress(&data, options)).map_err(python_error)?;
-    Ok(PyBytes::new(py, &output).unbind())
+    py.detach(|| fbz::decompress(data, options)).map_err(python_error)
 }
 
 #[pyfunction(name = "_compress")]
-fn py_compress(py: Python<'_>, data: &[u8], format: &str, threads: usize, memory_limit: usize, level: Option<u8>) -> PyResult<Py<PyBytes>> {
+fn py_compress(py: Python<'_>, data: &[u8], format: &str, threads: usize, memory_limit: usize, level: Option<u8>) -> PyResult<Vec<u8>> {
     let format = match format {
         "bzip2" => EncodeFormat::Bzip2, "gzip" => EncodeFormat::Gzip, "lz4" => EncodeFormat::Lz4,
         _ => return Err(PyValueError::new_err("format must be 'bzip2', 'gzip', or 'lz4'"))
     };
-    let data = data.to_vec();
-    let output = py.detach(move || fbz::compress(&data, format, fbz::EncodeOptions { threads, memory_limit, level })).map_err(python_error)?;
-    Ok(PyBytes::new(py, &output).unbind())
+    py.detach(|| fbz::compress(data, format, EncodeOptions { threads, memory_limit, level })).map_err(python_error)
 }
 
-#[pyfunction(name = "_test_path")]
-fn py_test_path(py: Python<'_>, path: String, format: Option<&str>, threads: usize, memory_limit: usize) -> PyResult<()> {
+#[pyfunction(name = "_test")]
+fn py_test(py: Python<'_>, source: Input, format: Option<&str>, threads: usize, memory_limit: usize) -> PyResult<()> {
     let options = decode_options(format, threads, memory_limit)?;
-    py.detach(move || {
-        let source = Source::open(&path)?;
-        let stream_format = options.format.detect_path(Path::new(&path), source.as_slice())?;
-        let mut output = fbz::WriterSink::new(io::sink());
-        fbz::decode_stream_to_sink_with_progress(stream_format, source.as_slice(), &mut output, options, |_| {})
+    py.detach(|| match source {
+        Input::Bytes(data) => fbz::decompress_to_writer(&data, &mut io::sink(), options),
+        Input::Path(path) => {
+            let source = Source::open(&path)?;
+            let format = options.format.detect_path(&path, source.as_slice())?;
+            fbz::decode_stream_to_sink_with_progress(format, source.as_slice(), &mut fbz::WriterSink::new(io::sink()), options, |_| {})
+        }
     }).map_err(python_error)
 }
 
-#[pyfunction(name = "_test_bytes")]
-fn py_test_bytes(py: Python<'_>, data: &[u8], format: Option<&str>, threads: usize, memory_limit: usize) -> PyResult<()> {
-    let options = decode_options(format, threads, memory_limit)?;
-    let data = data.to_vec();
-    py.detach(move || fbz::decompress_to_writer(&data, &mut io::sink(), options)).map_err(python_error)
-}
-
 #[pyclass(name = "_Reader")]
-struct PyReader { inner: Mutex<Reader> }
+struct PyReader(Mutex<Reader>);
 
 const PY_READINTO_CHUNK: usize = 1024 * 1024;
 
 #[pymethods]
 impl PyReader {
-    #[staticmethod]
-    fn from_path(path: String, format: Option<&str>, threads: usize, memory_limit: usize) -> PyResult<Self> {
-        let options = decode_options(format, threads, memory_limit)?;
-        Ok(Self { inner: Mutex::new(Reader::open(path, options).map_err(python_error)?) })
+    #[new]
+    fn new(path: PathBuf, format: Option<&str>, threads: usize, memory_limit: usize) -> PyResult<Self> {
+        Ok(Self(Mutex::new(Reader::open(path, decode_options(format, threads, memory_limit)?).map_err(python_error)?)))
     }
 
-    fn read(&self, py: Python<'_>, size: i64) -> PyResult<Py<PyBytes>> {
-        let output = py.detach(|| {
-            let mut reader = self.inner.lock().map_err(|_| io::Error::other("reader lock poisoned"))?;
-            if size < 0 {
-                let mut output = Vec::new();
-                reader.read_to_end(&mut output)?;
-                Ok(output)
-            } else {
-                let count = usize::try_from(size).map_err(|_| io::Error::new(ErrorKind::InvalidInput, "requested read does not fit this platform"))?;
-                let mut output = vec![0; count];
+    /// A negative size reads to the end.
+    fn read(&self, py: Python<'_>, size: i64) -> PyResult<Vec<u8>> {
+        py.detach(|| {
+            let mut reader = self.0.lock().unwrap();
+            let mut output = Vec::new();
+            if let Ok(size) = usize::try_from(size) {
+                output.resize(size, 0);
                 let count = reader.read(&mut output)?;
                 output.truncate(count);
-                Ok(output)
-            }
-        }).map_err(python_read_error)?;
-        Ok(PyBytes::new(py, &output).unbind())
+            } else { reader.read_to_end(&mut output)?; }
+            Ok(output)
+        }).map_err(python_read_error)
     }
 
     fn readinto(&self, py: Python<'_>, buffer: PyBuffer<u8>) -> PyResult<usize> {
         if buffer.readonly() || !buffer.is_c_contiguous() { return Err(PyTypeError::new_err("readinto() requires a writable, contiguous byte buffer")); }
         let mut output = vec![0; buffer.item_count().min(PY_READINTO_CHUNK)];
-        let count = py.detach(|| {
-            let mut reader = self.inner.lock().map_err(|_| io::Error::other("reader lock poisoned"))?;
-            reader.read(&mut output)
-        }).map_err(python_read_error)?;
+        let count = py.detach(|| self.0.lock().unwrap().read(&mut output)).map_err(python_read_error)?;
         // SAFETY: the live buffer export pins writable, contiguous storage, and count fits both allocations.
         // The fresh output cannot overlap it. Copy only with the GIL (required by this module), without Python calls or Rust references to its storage.
         if count != 0 {
@@ -133,67 +118,48 @@ impl PyReader {
 }
 
 #[pyclass(name = "_IndexedReader")]
-struct PyIndexedReader { inner: Mutex<IndexedReader> }
+struct PyIndexedReader(Mutex<IndexedReader>);
 
 #[pymethods]
 impl PyIndexedReader {
-    #[staticmethod]
-    fn from_path(py: Python<'_>, path: String, threads: usize, memory_limit: usize, index_path: Option<String>, cache_limit: usize) -> PyResult<Self> {
-        let inner = py.detach(move || match index_path {
-            Some(index_path) => IndexedReader::open_with_index(path, index_path, cache_limit),
-            None => IndexedReader::from_source(Source::open(path)?, None, DecodeOptions { threads, memory_limit, ..DecodeOptions::default() }, cache_limit),
-        }).map_err(python_error)?;
-        Ok(Self { inner: Mutex::new(inner) })
-    }
-
-    #[staticmethod]
-    fn from_bytes(py: Python<'_>, data: &[u8], threads: usize, memory_limit: usize, index: Option<&[u8]>, cache_limit: usize) -> PyResult<Self> {
-        let data = data.to_vec();
-        let index = index.map(<[u8]>::to_vec);
-        let inner = py.detach(move || match index {
-            Some(index) => IndexedReader::from_bytes_with_index(data, &index, cache_limit),
-            None => {
-                IndexedReader::from_source(Source::from_bytes(data), None, DecodeOptions { threads, memory_limit, ..DecodeOptions::default() }, cache_limit)
-            }
-        }).map_err(python_error)?;
-        Ok(Self { inner: Mutex::new(inner) })
-    }
-
-    fn read(&self, py: Python<'_>, size: i64) -> PyResult<Py<PyBytes>> {
-        let output = py.detach(|| {
-            let mut reader = self.inner.lock().map_err(|_| Error::InvalidConfiguration("reader lock poisoned".into()))?;
-            let remaining = reader.size() - reader.position();
-            let count = if size < 0 { remaining } else { remaining.min(size as u64) };
-            let count = usize::try_from(count).map_err(|_| Error::InvalidConfiguration("requested read does not fit this platform".into()))?;
-            let mut output = vec![0; count];
-            reader.read_exact(&mut output)?;
-            Ok::<_, Error>(output)
-        }).map_err(python_error)?;
-        Ok(PyBytes::new(py, &output).unbind())
-    }
-
-    #[pyo3(signature = (offset, whence=0))]
-    fn seek(&self, py: Python<'_>, offset: i64, whence: i32) -> PyResult<u64> {
+    #[new]
+    fn new(py: Python<'_>, source: Input, threads: usize, memory_limit: usize, index: Option<Input>, cache_limit: usize) -> PyResult<Self> {
+        let options = DecodeOptions { threads, memory_limit, ..DecodeOptions::default() };
         py.detach(|| {
-            let mut reader = self.inner.lock().map_err(|_| Error::InvalidConfiguration("reader lock poisoned".into()))?;
-            let position = match whence {
-                0 if offset >= 0 => SeekFrom::Start(offset as u64),
-                0 => return Err(Error::Io(io::Error::new(ErrorKind::InvalidInput, "negative absolute seek"))), 1 => SeekFrom::Current(offset),
-                2 => SeekFrom::End(offset), _ => return Err(Error::Io(io::Error::new(ErrorKind::InvalidInput, "invalid whence")))
-            };
-            reader.seek(position).map_err(Error::from)
+            let source = source.open()?;
+            let index = index.map(|index| Index::from_bytes(index.open()?.as_slice(), source.as_slice())).transpose()?;
+            IndexedReader::from_source(source, index, options, cache_limit)
+        }).map(|reader| Self(Mutex::new(reader))).map_err(python_error)
+    }
+
+    /// A negative size reads to the end.
+    fn read(&self, py: Python<'_>, size: i64) -> PyResult<Vec<u8>> {
+        py.detach(|| {
+            let mut reader = self.0.lock().unwrap();
+            let size = u64::try_from(size).unwrap_or(u64::MAX).min(reader.size() - reader.position());
+            let mut output = vec![0; size as usize];
+            reader.read_exact(&mut output)?;
+            Ok(output)
         }).map_err(python_error)
     }
 
-    fn tell(&self) -> PyResult<u64> { self.inner.lock().map(|reader| reader.position()).map_err(|_| PyValueError::new_err("reader lock poisoned")) }
+    fn seek(&self, py: Python<'_>, offset: i64, whence: i32) -> PyResult<u64> {
+        let position = match whence {
+            // A negative offset turns into one past any end, which `IndexedReader` rejects.
+            0 => SeekFrom::Start(offset as u64),
+            1 => SeekFrom::Current(offset),
+            2 => SeekFrom::End(offset),
+            _ => return Err(PyOSError::new_err("invalid whence")),
+        };
+        py.detach(|| self.0.lock().unwrap().seek(position)).map_err(|error| PyOSError::new_err(error.to_string()))
+    }
+
+    fn tell(&self) -> u64 { self.0.lock().unwrap().position() }
 
     #[getter]
-    fn size(&self) -> PyResult<u64> { self.inner.lock().map(|reader| reader.size()).map_err(|_| PyValueError::new_err("reader lock poisoned")) }
+    fn size(&self) -> u64 { self.0.lock().unwrap().size() }
 
-    fn index_bytes(&self, py: Python<'_>) -> PyResult<Py<PyBytes>> {
-        let encoded = self.inner.lock().map(|reader| reader.index().to_bytes()).map_err(|_| PyValueError::new_err("reader lock poisoned"))?;
-        Ok(PyBytes::new(py, &encoded).unbind())
-    }
+    fn index_bytes(&self) -> Vec<u8> { self.0.lock().unwrap().index().to_bytes() }
 }
 
 #[pymodule(gil_used = true)]
@@ -202,13 +168,11 @@ fn _core(m: &Bound<'_, PyModule>) -> PyResult<()> {
     m.add_function(wrap_pyfunction!(py_bz2_crc32, m)?)?;
     m.add_function(wrap_pyfunction!(py_decompress, m)?)?;
     m.add_function(wrap_pyfunction!(py_compress, m)?)?;
+    m.add_function(wrap_pyfunction!(py_test, m)?)?;
     m.add("DEFAULT_MEMORY_LIMIT", fbz::DEFAULT_MEMORY_LIMIT)?;
     m.add("DEFAULT_CACHE_LIMIT", fbz::DEFAULT_CACHE_LIMIT)?;
-    m.add_function(wrap_pyfunction!(py_test_path, m)?)?;
-    m.add_function(wrap_pyfunction!(py_test_bytes, m)?)?;
     m.add_class::<PyReader>()?;
     m.add_class::<PyIndexedReader>()?;
     m.add("BadCompressedFile", m.py().get_type::<BadCompressedFile>())?;
-    m.add("__version__", env!("CARGO_PKG_VERSION"))?;
-    Ok(())
+    m.add("__version__", env!("CARGO_PKG_VERSION"))
 }

@@ -106,6 +106,7 @@ fn archive_selection_and_preview_share_filters_across_formats() {
         let archive = root.join(&output);
         let packed = binary().current_dir(directory.path()).args(["c", "project", "-o"]).arg(&archive).output().unwrap();
         assert!(packed.status.success(), "{}", String::from_utf8_lossy(&packed.stderr));
+        assert_eq!(fs::metadata(&archive).unwrap().permissions(), fs::metadata(root.join("src/app.py")).unwrap().permissions());
         let names = archive_names(&archive);
         for name in [".hidden.py", "ignored.py", ".git/config", "empty"] { assert!(names.contains(&format!("project/{name}"))); }
         assert!(!names.contains(&format!("project/{output}")));
@@ -503,14 +504,22 @@ fn command_help_and_options_are_scoped() {
 }
 
 #[test]
-fn stdin_decodes_to_stdout() {
+fn stdin_writes_to_stdout_or_a_file() {
+    let directory = tempfile::tempdir().unwrap();
+    let run = |args: &[&str], input: &[u8]| {
+        let mut child = binary().current_dir(&directory).args(args).stdin(Stdio::piped()).stdout(Stdio::piped()).spawn().unwrap();
+        child.stdin.take().unwrap().write_all(input).unwrap();
+        let output = child.wait_with_output().unwrap();
+        assert!(output.status.success());
+        output.stdout
+    };
     let plain = b"stdin uses the same decode options";
     let compressed = compress(plain, Level::BEST);
-    let mut child = binary().args(["-", "-P", "2", "--memory-limit", "128M"]).stdin(Stdio::piped()).stdout(Stdio::piped()).spawn().unwrap();
-    child.stdin.take().unwrap().write_all(&compressed).unwrap();
-    let output = child.wait_with_output().unwrap();
-    assert!(output.status.success());
-    assert_eq!(output.stdout, plain);
+    assert_eq!(run(&["-", "-P", "2", "--memory-limit", "128M"], &compressed), plain);
+    run(&["-", "-o", "plain"], &compressed);
+    assert_eq!(fs::read(directory.path().join("plain")).unwrap(), plain);
+    run(&["c", "-", "-o", "again.bz2"], plain);
+    assert_eq!(run(&["again.bz2", "-o", "-"], b""), plain);
 }
 
 #[test]
