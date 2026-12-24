@@ -1,6 +1,7 @@
 //! Gzip framing and DEFLATE compression/decompression implemented in safe Rust.
 
 use crc32fast::Hasher;
+use serde::{Serialize, Serializer};
 use std::{io, io::Write, sync::OnceLock};
 
 use crate::{
@@ -25,21 +26,32 @@ impl BlockKind {
     pub fn as_str(self) -> &'static str { match self { Self::Stored => "stored", Self::FixedHuffman => "fixed", Self::DynamicHuffman => "dynamic" } }
 }
 
-#[derive(Clone, Debug, PartialEq, Eq)]
+impl Serialize for BlockKind {
+    fn serialize<S: Serializer>(&self, serializer: S) -> std::result::Result<S::Ok, S::Error> { serializer.serialize_str(self.as_str()) }
+}
+
+/// Serialize header text, which gzip doesn't promise is UTF-8.
+fn lossy<S: Serializer>(text: &Option<Vec<u8>>, serializer: S) -> std::result::Result<S::Ok, S::Error> {
+    text.as_deref().map(String::from_utf8_lossy).serialize(serializer)
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize)]
 pub struct Member {
-    pub compressed_start: u64, pub deflate_start: u64, pub compressed_end: u64, pub decoded_start: u64, pub decoded_len: u64, pub expected_crc: u32,
-    pub mtime: u32, pub extra_flags: u8, pub operating_system: u8, pub name: Option<Vec<u8>>, pub comment: Option<Vec<u8>>
+    pub compressed_start: u64, pub deflate_start: u64, pub compressed_end: u64, pub decoded_start: u64, #[serde(rename = "decoded_bytes")] pub decoded_len: u64,
+    pub expected_crc: u32, pub mtime: u32, pub extra_flags: u8, pub operating_system: u8, #[serde(serialize_with = "lossy")] pub name: Option<Vec<u8>>,
+    #[serde(serialize_with = "lossy")] pub comment: Option<Vec<u8>>
 }
 
-#[derive(Clone, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, PartialEq, Eq, Serialize)]
 pub struct Block {
-    pub member: u32, pub kind: BlockKind, pub final_block: bool, pub compressed_start_bit: u64, pub compressed_end_bit: u64, pub decoded_start: u64,
-    pub decoded_len: u64
+    pub member: u32, pub kind: BlockKind, #[serde(rename = "final")] pub final_block: bool, pub compressed_start_bit: u64, pub compressed_end_bit: u64,
+    pub decoded_start: u64, #[serde(rename = "decoded_bytes")] pub decoded_len: u64
 }
 
-#[derive(Clone, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, PartialEq, Eq, Serialize)]
 pub struct Report {
-    pub source_len: u64, pub decoded_len: u64, pub members: Vec<Member>, pub blocks: Vec<Block>, pub speculative_chunks: u64, pub fallback_chunks: u64
+    #[serde(rename = "source_bytes")] pub source_len: u64, #[serde(rename = "decoded_bytes")] pub decoded_len: u64, pub members: Vec<Member>,
+    pub blocks: Vec<Block>, pub speculative_chunks: u64, pub fallback_chunks: u64
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]

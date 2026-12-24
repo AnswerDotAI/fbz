@@ -14,10 +14,11 @@ use std::io::{self, Read, Write};
 
 use bitwriter::BitWriter;
 
-use crate::{EncodeOptions, Error, Result, crc::Bz2Crc, pipeline::StreamingOrdered};
+use crate::{
+    BLOCK_MAGIC, END_MAGIC, EncodeOptions, Error, Result, combine_stream_crc, crc::Bz2Crc, decoder::GROUP_SIZE, huffman::canonical_codes,
+    pipeline::StreamingOrdered,
+};
 
-const BLOCK_MAGIC: u64 = 0x3141_5926_5359;
-const EOS_MAGIC: u64 = 0x1772_4538_5090;
 const AUTO_WORKERS: usize = 12;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -27,40 +28,32 @@ struct BlockJob { rle: Vec<u8>, crc: u32, input_len: usize }
 
 struct EncodedBlock { bytes: Vec<u8>, bit_len: usize, crc: u32, input_len: usize }
 
+/// Write a 16-bit map of the groups of 16 bytes in use, then a map of each of those groups.
 fn write_symbol_map(output: &mut BitWriter, in_use: &[u8]) {
-    let mut used = [false; 256];
-    for &byte in in_use { used[byte as usize] = true; }
-    let mut groups = 0_u32;
-    for (index, chunk) in used.chunks(16).enumerate() { if chunk.iter().any(|&value| value) { groups |= 1 << (15 - index); } }
-    output.write_bits(16, groups);
-    for (index, chunk) in used.chunks(16).enumerate() {
-        if groups & (1 << (15 - index)) == 0 { continue; }
-        let mut bits = 0_u32;
-        for (bit, &value) in chunk.iter().enumerate() { if value { bits |= 1 << (15 - bit); } }
-        output.write_bits(16, bits);
-    }
+    let mut groups = [0_u32; 16];
+    for &byte in in_use { groups[usize::from(byte >> 4)] |= 0x8000 >> (byte & 15); }
+    output.write_bits(16, (0..16).filter(|&group| groups[group] != 0).map(|group| 0x8000 >> group).sum());
+    for bits in groups.into_iter().filter(|&bits| bits != 0) { output.write_bits(16, bits); }
 }
 
 fn encode_block(job: BlockJob) -> EncodedBlock {
     let (last, origin) = bwt::transform(&job.rle);
     let symbols = mtf::encode(&last);
-    let coding = huffman::build(&symbols.syms, symbols.alpha_size());
+    let (selectors, lengths) = huffman::build(&symbols.syms, symbols.alpha_size());
     let mut output = BitWriter::with_capacity(job.rle.len() / 2);
     output.write_magic(BLOCK_MAGIC);
     output.write_u32(job.crc);
     output.write_bit(0);
     output.write_bits(24, origin as u32);
     write_symbol_map(&mut output, &symbols.in_use);
-    output.write_bits(3, coding.n_groups as u32);
-    output.write_bits(15, coding.selectors.len() as u32);
-    huffman::write_selectors(&mut output, &coding.selectors, coding.n_groups);
-    huffman::write_tables(&mut output, &coding.lens);
-    for (group, &table) in coding.selectors.iter().enumerate() {
-        let start = group * huffman::GROUP_SIZE;
-        let end = (start + huffman::GROUP_SIZE).min(symbols.syms.len());
-        let lengths = &coding.lens[table as usize];
-        let codes = &coding.codes[table as usize];
-        for &symbol in &symbols.syms[start..end] { output.write_bits(lengths[symbol as usize] as u32, codes[symbol as usize]); }
+    output.write_bits(3, lengths.len() as u32);
+    output.write_bits(15, selectors.len() as u32);
+    huffman::write_selectors(&mut output, &selectors, lengths.len());
+    huffman::write_tables(&mut output, &lengths);
+    let codes: Vec<_> = lengths.iter().map(|lengths| canonical_codes(lengths)).collect();
+    for (group, &table) in symbols.syms.chunks(GROUP_SIZE).zip(&selectors) {
+        let (lengths, codes) = (&lengths[table as usize], &codes[table as usize]);
+        for &symbol in group { output.write_bits(lengths[symbol as usize] as u32, codes[symbol as usize]); }
     }
     let (bytes, bit_len) = output.finish_bits();
     EncodedBlock { bytes, bit_len, crc: job.crc, input_len: job.input_len }
@@ -107,7 +100,7 @@ impl<W: Write> Encoder<W> {
         let block = self.pipeline.take_next()?;
         self.bits.write_buffer(&block.bytes, block.bit_len);
         self.drain_bits()?;
-        self.combined_crc = self.combined_crc.rotate_left(1) ^ block.crc;
+        self.combined_crc = combine_stream_crc(self.combined_crc, block.crc);
         self.input_len += block.input_len as u64;
         self.blocks += 1;
         Ok(())
@@ -134,7 +127,7 @@ impl<W: Write> Encoder<W> {
         if let Some(group) = self.runs.finish() { self.commit_group(group)?; }
         self.submit_block()?;
         while self.pipeline.has_pending() { self.commit_next()?; }
-        self.bits.write_magic(EOS_MAGIC);
+        self.bits.write_magic(END_MAGIC);
         self.bits.write_u32(self.combined_crc);
         let trailing = mem::take(&mut self.bits).finish();
         self.output.as_mut().unwrap().write_all(&trailing)?;

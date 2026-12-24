@@ -1,4 +1,4 @@
-//! MSB-first bit writer — the mirror image of the decoder's `BitReader`.
+//! MSB-first bit writer — the mirror image of the decoder's `Bits`.
 //!
 //! Sans-io by construction: everything lands in a `Vec<u8>` the caller owns.
 

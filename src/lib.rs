@@ -1,7 +1,5 @@
 //! Fast parallel compression and decompression for bzip2, gzip, LZ4, and ZIP.
 
-mod bitreader;
-mod block;
 mod bz2_encode;
 mod crc;
 mod cursor;
@@ -14,6 +12,7 @@ mod error;
 mod format;
 pub mod gzip;
 mod history;
+mod huffman;
 mod index;
 mod indexed;
 pub mod lz4;
@@ -26,8 +25,6 @@ mod source;
 mod stream;
 pub mod zip;
 
-pub use bitreader::BitReader;
-pub use block::{MAX_DECODED_BLOCK, MAX_ENCODED_BLOCK, decode_block};
 pub use bz2_encode::{EncodeReport as Bzip2EncodeReport, Encoder as Bzip2Encoder, compress as compress_bzip2, compress_to_writer as compress_bzip2_to_writer};
 pub use crc::{bz2_crc32, combine_stream_crc};
 pub use decode::{
@@ -35,6 +32,7 @@ pub use decode::{
     decompress as decompress_bzip2, decompress_to_sink_with_progress, decompress_to_writer as decompress_bzip2_to_writer,
     decompress_to_writer_with_progress as decompress_bzip2_to_writer_with_progress,
 };
+pub use decoder::{MAX_DECODED_BLOCK, MAX_ENCODED_BLOCK, decode_block};
 pub use encode::{EncodeFormat, EncodeOptions, EncodeProgress, EncodeReport, Encoder, compress, compress_to_writer, compress_to_writer_with_progress};
 pub use error::{DecodeError, Error, Result};
 pub use format::{BLOCK_MAGIC, BlockCandidate, END_MAGIC, EndCandidate, ScanResult, StreamHeaderCandidate, scan};

@@ -1,13 +1,8 @@
-use decoder::DecodedCandidate;
-use std::{io, io::Write, mem, sync::Arc, thread};
+use std::{io, io::Write, mem, thread};
 
-use rayon::{ThreadPool, ThreadPoolBuilder};
-
-use crate::format::scan_with_pool;
-use crate::pipeline::{Job, OrderedResults, PipelineLimits, run_ordered};
 use crate::{
-    BlockCandidate, BlockIndex, DecodeError, DecodeFormat, EndCandidate, Error, Index, MAX_DECODED_BLOCK, OutputSink, Result, StreamIndex, WriterSink,
-    combine_stream_crc, decoder,
+    BLOCK_MAGIC, BlockIndex, DecodeError, DecodeFormat, END_MAGIC, Error, Index, MAX_DECODED_BLOCK, OutputSink, Result, StreamIndex, WriterSink,
+    combine_stream_crc, decoder::{Bits, DecodedBlock, Decoder, decode_error}, format::scan_with_pool, pipeline::{Job, PipelineLimits, run_ordered, thread_pool}
 };
 
 pub const DEFAULT_MEMORY_LIMIT: usize = 1024 * 1024 * 1024;
@@ -38,13 +33,6 @@ impl DecodeOptions {
     }
 }
 
-#[derive(Clone, Debug)]
-enum Marker { Block(BlockCandidate), End(EndCandidate) }
-
-impl Marker {
-    fn bit_offset(&self) -> u64 { match self { Self::Block(block) => block.bit_offset, Self::End(end) => end.bit_offset } }
-}
-
 pub fn decompress(data: &[u8], options: DecodeOptions) -> Result<Vec<u8>> {
     let mut output = Vec::new();
     decompress_to_writer(data, &mut output, options)?;
@@ -63,199 +51,104 @@ pub fn decompress_to_writer_with_progress(data: &[u8], output: &mut impl Write, 
 
 /// Decode into an output that can take ownership of completed chunks.
 #[doc(hidden)]
-pub fn decompress_to_sink_with_progress(
-    data: &[u8], output: &mut impl OutputSink, options: DecodeOptions, mut progress: impl FnMut(DecodeProgress)) -> Result<()> {
-    let options = options.validate()?;
-    if options.resolved_threads() == 1 {
-        return decoder::decode_serial_with_progress(data, output, &mut |compressed_bytes, decoded_bytes| {
-            progress(DecodeProgress { compressed_bytes, decoded_bytes });
-        });
-    }
-    let prefetched = if data.get(4..10) == Some(&[0x31, 0x41, 0x59, 0x26, 0x53, 0x59]) {
-        let level = parse_header(data, 0)?;
-        let (expected_crc, mut decoded) = decoder::decode_first_candidate(data)?;
-        if decoded.block_len > usize::from(level) * 100_000 { return Err(Error::Decode { bit_offset: 32, source: DecodeError::BlockOverflow }); }
-        output.write_owned_from(mem::take(&mut decoded.output), 0)?;
-        Some(PrefetchedCandidate { bit_offset: 32, expected_crc, decoded })
-    } else { None };
-    decode_to_sink_impl_with_prefetched(data, output, options, &mut progress, prefetched).map(|_| ())
+pub fn decompress_to_sink_with_progress(data: &[u8], output: &mut impl OutputSink, options: DecodeOptions, progress: impl FnMut(DecodeProgress)) -> Result<()> {
+    decode(data, output, options, progress).map(drop)
 }
 
 pub fn build_index(data: &[u8], options: DecodeOptions) -> Result<Index> { build_index_with_progress(data, options, |_| {}) }
 
-pub fn build_index_with_progress(data: &[u8], options: DecodeOptions, mut progress: impl FnMut(DecodeProgress)) -> Result<Index> {
-    let mut output = WriterSink::new(io::sink());
-    decode_to_sink_impl(data, &mut output, options, &mut progress)
+pub fn build_index_with_progress(data: &[u8], options: DecodeOptions, progress: impl FnMut(DecodeProgress)) -> Result<Index> {
+    decode_to_writer_with_progress(data, &mut io::sink(), options, progress)
 }
 
 /// Decode a complete bzip2 input, validate every CRC, and build its block index.
 pub fn decode_to_writer(data: &[u8], output: &mut impl Write, options: DecodeOptions) -> Result<Index> {
-    let mut output = WriterSink::new(output);
-    decode_to_sink_impl(data, &mut output, options, &mut |_| {})
+    decode_to_writer_with_progress(data, output, options, |_| {})
 }
 
 /// Decode a complete bzip2 input, return its index, and report completed work.
-pub fn decode_to_writer_with_progress(data: &[u8], output: &mut impl Write, options: DecodeOptions, mut progress: impl FnMut(DecodeProgress)) -> Result<Index> {
-    let mut output = WriterSink::new(output);
-    decode_to_sink_impl(data, &mut output, options, &mut progress)
+pub fn decode_to_writer_with_progress(data: &[u8], output: &mut impl Write, options: DecodeOptions, progress: impl FnMut(DecodeProgress)) -> Result<Index> {
+    let (decoded_len, streams, blocks) = decode(data, &mut WriterSink::new(output), options, progress)?;
+    Ok(Index::new(data, decoded_len, streams, blocks))
 }
 
-fn decode_to_sink_impl(data: &[u8], output: &mut impl OutputSink, options: DecodeOptions, progress: &mut impl FnMut(DecodeProgress)) -> Result<Index> {
-    decode_to_sink_impl_with_prefetched(data, output, options, progress, None)
-}
+type Decoded = (u64, Vec<StreamIndex>, Vec<BlockIndex>);
 
-struct PrefetchedCandidate { bit_offset: u64, expected_crc: u32, decoded: DecodedCandidate }
+/// The first block follows the 32-bit header.
+const FIRST_BLOCK: u64 = 32;
 
-fn decode_to_sink_impl_with_prefetched(
-    data: &[u8], output: &mut impl OutputSink, options: DecodeOptions, progress: &mut impl FnMut(DecodeProgress), prefetched: Option<PrefetchedCandidate>
-) -> Result<Index> {
+fn decode(data: &[u8], output: &mut impl OutputSink, options: DecodeOptions, progress: impl FnMut(DecodeProgress)) -> Result<Decoded> {
     let options = options.validate()?;
     let threads = options.resolved_threads();
-    let pool = thread_pool(threads)?;
-    let scanned = scan_with_pool(data, pool.as_deref(), || output.is_cancelled())?;
-    let mut markers: Vec<_> = scanned.blocks.into_iter().map(Marker::Block).collect();
-    markers.extend(scanned.stream_ends.into_iter().map(Marker::End));
-    markers.sort_unstable_by_key(Marker::bit_offset);
-    markers.dedup_by_key(|marker| marker.bit_offset());
+    let mut decoder = Decoder::default();
+    if threads == 1 { return assemble(data, output, progress, |start, level| decoder.block(data, start, level)); }
 
-    if markers.len() > data.len() / 16 + 64 { return Err(Error::InvalidConfiguration("input contains too many speculative markers".into())); }
+    // Emit the first block without waiting for a scan of the whole input.
+    let mut first = None;
+    if Bits::at(data, FIRST_BLOCK).and_then(|mut bits| bits.magic()).is_ok_and(|magic| magic == BLOCK_MAGIC) {
+        let mut block = decoder.block(data, FIRST_BLOCK, parse_header(data, 0)?)?;
+        output.write_owned_from(mem::take(&mut block.output), 0)?;
+        first = Some(block);
+    }
 
-    let prefetched = prefetched.map(|prefetched| {
-        let marker_index = marker_at(&markers, prefetched.bit_offset)?;
-        let Marker::Block(block) = &markers[marker_index] else { return Err(required_marker(prefetched.bit_offset)) };
-        if block.expected_crc != prefetched.expected_crc { return Err(Error::Decode { bit_offset: prefetched.bit_offset, source: DecodeError::InvalidBlock }); }
-        Ok((marker_index, prefetched.decoded))
-    }).transpose()?;
-
-    let Some(pool) = pool else {
-        debug_assert!(prefetched.is_none());
-        let mut candidates = SerialCandidates { data, markers: &markers };
-        return assemble(data, output, &markers, &mut candidates, progress);
-    };
-    let jobs: Vec<_> = markers.iter().enumerate().filter_map(|(marker_index, marker)| match marker {
-        Marker::Block(_) if prefetched.as_ref().is_some_and(|(prefetched_index, _)| *prefetched_index == marker_index) => None,
-        Marker::Block(block) => Some(Job { key: marker_index, reservation: MAX_DECODED_BLOCK,
-            payload: CandidateJob { start_bit: block.bit_offset, expected_crc: block.expected_crc } }), Marker::End(_) => None
-    }).collect();
+    // The scan can also match compressed data that only looks like a marker. `assemble` follows the real blocks and skips the rest.
+    let pool = thread_pool(threads, "fbz")?;
+    let candidates = scan_with_pool(data, &pool, || output.is_cancelled())?.blocks;
+    if candidates.len() > data.len() / 16 + 64 { return Err(Error::InvalidConfiguration("input contains too many speculative markers".into())); }
+    let jobs: Vec<_> = candidates.iter().enumerate().filter(|(_, block)| first.is_none() || block.bit_offset != FIRST_BLOCK)
+        .map(|(key, block)| Job { key, reservation: MAX_DECODED_BLOCK, payload: block.bit_offset }).collect();
     run_ordered(
-        &pool, &jobs, PipelineLimits { memory: options.memory_limit, active: usize::MAX },
-        |job| decoder::decode_candidate(data, job.start_bit, job.expected_crc), candidate_len, |results| {
-            let mut candidates = ParallelCandidates { results, prefetched };
-            assemble(data, output, &markers, &mut candidates, progress)
+        &pool, &jobs, PipelineLimits { memory: options.memory_limit, active: usize::MAX }, |&start| Decoder::default().block(data, start, 9),
+        |block| block.as_ref().map_or(0, |block| block.output.len()), |results| {
+            assemble(data, output, progress, |start, _| {
+                if start == FIRST_BLOCK && let Some(first) = first.take() { return Ok(first); }
+                let key = candidates.binary_search_by_key(&start, |block| block.bit_offset).map_err(|_| decode_error(start, DecodeError::Truncated))?;
+                results.discard_before(key);
+                results.take(key)?
+            })
         })
 }
 
+/// Follow the exact chain of streams and blocks, writing each block that `decode_block` returns for a start bit and level.
 fn assemble(
-    data: &[u8], output: &mut impl OutputSink, markers: &[Marker], candidates: &mut impl Candidates, progress: &mut impl FnMut(DecodeProgress)
-) -> Result<Index> {
-    let mut blocks = Vec::new();
-    let mut streams = Vec::new();
-    let mut decoded_offset = 0_u64;
-    let mut header_byte = 0_u64;
-
-    while header_byte < data.len() as u64 {
-        let level = parse_header(data, header_byte)?;
-        let stream_number = streams.len() as u64;
-        let first_block = blocks.len() as u64;
-        let stream_decoded_start = decoded_offset;
-        let mut combined_crc = 0_u32;
-        let current_bit = header_byte.checked_mul(8).and_then(|bit| bit.checked_add(32)).ok_or_else(offset_overflow)?;
-        let mut marker_index = marker_at(markers, current_bit)?;
-        loop {
-            match &markers[marker_index] {
-                Marker::End(end) => {
-                    if end.expected_stream_crc != combined_crc { return Err(Error::Decode { bit_offset: end.bit_offset, source: DecodeError::CrcMismatch }); }
-                    let after_eos = end.bit_offset.checked_add(80).ok_or_else(offset_overflow)?;
-                    streams.push(StreamIndex { compressed_header_byte: header_byte, block_size_100k: level, first_block,
-                        block_count: blocks.len() as u64 - first_block, decoded_start: stream_decoded_start, decoded_len: decoded_offset - stream_decoded_start,
-                        eos_bit: end.bit_offset, expected_stream_crc: end.expected_stream_crc });
-                    header_byte = after_eos.checked_add(7).ok_or_else(offset_overflow)? / 8;
-                    break;
-                }
-                Marker::Block(block) => {
-                    let decoded = candidates.take(marker_index)?;
-                    if decoded.block_len > usize::from(level) * 100_000 {
-                        return Err(Error::Decode { bit_offset: block.bit_offset, source: DecodeError::BlockOverflow });
-                    }
-                    let end_index = marker_at(markers, decoded.end_bit)?;
-                    candidates.discard_before(end_index);
-                    let decoded_len = decoded.decoded_len as u64;
-                    output.write_owned_from(decoded.output, 0)?;
-                    blocks.push(BlockIndex { compressed_start_bit: block.bit_offset, compressed_end_bit: markers[end_index].bit_offset(),
-                        decoded_start: decoded_offset, decoded_len, expected_crc: block.expected_crc, stream: stream_number });
-                    decoded_offset = decoded_offset.checked_add(decoded_len).ok_or_else(offset_overflow)?;
-                    progress(DecodeProgress { compressed_bytes: decoded.end_bit.div_ceil(8), decoded_bytes: decoded_offset });
-                    combined_crc = combine_stream_crc(combined_crc, block.expected_crc);
-                    marker_index = end_index;
-                }
-            }
-        }
-        if header_byte == data.len() as u64 { break; }
-        if header_byte > data.len() as u64 { return Err(Error::Decode { bit_offset: data.len() as u64 * 8, source: DecodeError::Truncated }); }
+    data: &[u8], output: &mut impl OutputSink, mut progress: impl FnMut(DecodeProgress), mut decode_block: impl FnMut(u64, u8) -> Result<DecodedBlock>
+) -> Result<Decoded> {
+    let (mut decoded_len, mut streams, mut blocks) = (0, Vec::new(), Vec::new());
+    let mut header = 0;
+    while header < data.len() {
+        let level = parse_header(data, header)?;
+        let mut bits = Bits::at(data, header as u64 * 8 + 32)?;
+        let (first_block, decoded_start) = (blocks.len() as u64, decoded_len);
+        let mut stream_crc = 0;
+        let eos_bit = loop {
+            let start = bits.position();
+            match bits.magic()? { BLOCK_MAGIC => (), END_MAGIC => break start, _ => return Err(decode_error(start, DecodeError::InvalidMagic)) }
+            let block = decode_block(start, level)?;
+            if block.encoded_len > usize::from(level) * 100_000 { return Err(decode_error(start, DecodeError::BlockOverflow)); }
+            output.write_owned_from(block.output, 0)?;
+            blocks.push(BlockIndex { compressed_start_bit: start, compressed_end_bit: block.end_bit, decoded_start: decoded_len, decoded_len: block.decoded_len,
+                expected_crc: block.crc, stream: streams.len() as u64 });
+            decoded_len += block.decoded_len;
+            progress(DecodeProgress { compressed_bytes: block.end_bit.div_ceil(8), decoded_bytes: decoded_len });
+            stream_crc = combine_stream_crc(stream_crc, block.crc);
+            bits = Bits::at(data, block.end_bit)?;
+        };
+        if bits.read(32)? != stream_crc { return Err(decode_error(eos_bit, DecodeError::CrcMismatch)); }
+        streams.push(StreamIndex { compressed_header_byte: header as u64, block_size_100k: level, first_block, block_count: blocks.len() as u64 - first_block,
+            decoded_start, decoded_len: decoded_len - decoded_start, eos_bit, expected_stream_crc: stream_crc });
+        header = bits.position().div_ceil(8) as usize;
     }
-
     output.flush()?;
-    progress(DecodeProgress { compressed_bytes: data.len() as u64, decoded_bytes: decoded_offset });
-    Ok(Index::new(data, decoded_offset, streams, blocks))
+    progress(DecodeProgress { compressed_bytes: data.len() as u64, decoded_bytes: decoded_len });
+    Ok((decoded_len, streams, blocks))
 }
 
-trait Candidates {
-    fn take(&mut self, marker_index: usize) -> Result<DecodedCandidate>;
-    fn discard_before(&mut self, marker_index: usize);
-}
-
-struct SerialCandidates<'a> { data: &'a [u8], markers: &'a [Marker] }
-
-impl Candidates for SerialCandidates<'_> {
-    fn take(&mut self, marker_index: usize) -> Result<DecodedCandidate> {
-        let Marker::Block(block) = &self.markers[marker_index] else { return Err(required_marker(self.markers[marker_index].bit_offset())) };
-        decoder::decode_candidate(self.data, block.bit_offset, block.expected_crc)
-    }
-
-    fn discard_before(&mut self, _marker_index: usize) {}
-}
-
-#[derive(Clone, Copy)]
-struct CandidateJob { start_bit: u64, expected_crc: u32 }
-
-fn candidate_len(result: &Result<DecodedCandidate>) -> usize { result.as_ref().map_or(0, |decoded| decoded.output.len()) }
-
-struct ParallelCandidates<'results, 'pipeline> {
-    results: &'results mut OrderedResults<'pipeline, Result<DecodedCandidate>>, prefetched: Option<(usize, DecodedCandidate)>
-}
-
-impl Candidates for ParallelCandidates<'_, '_> {
-    fn take(&mut self, marker_index: usize) -> Result<DecodedCandidate> {
-        if self.prefetched.as_ref().is_some_and(|(prefetched_index, _)| *prefetched_index == marker_index) { return Ok(self.prefetched.take().unwrap().1); }
-        self.results.take(marker_index)?
-    }
-
-    fn discard_before(&mut self, marker_index: usize) {
-        if self.prefetched.as_ref().is_some_and(|(prefetched_index, _)| *prefetched_index < marker_index) { self.prefetched.take(); }
-        self.results.discard_before(marker_index);
+/// Read the stream header at a byte offset and return its level.
+fn parse_header(data: &[u8], offset: usize) -> Result<u8> {
+    let bit = offset as u64 * 8;
+    match data.get(offset..offset + 4) {
+        Some([b'B', b'Z', b'h', level @ b'1'..=b'9']) => Ok(level - b'0'),
+        Some([b'B', b'Z', b'h', _]) => Err(decode_error(bit + 24, DecodeError::InvalidLevel)), Some(_) => Err(decode_error(bit, DecodeError::InvalidMagic)),
+        None => Err(decode_error(bit, DecodeError::Truncated))
     }
 }
-
-pub(crate) fn thread_pool(threads: usize) -> Result<Option<Arc<ThreadPool>>> {
-    if threads <= 1 { return Ok(None); }
-    ThreadPoolBuilder::new().num_threads(threads).thread_name(|number| format!("fbz-{number}")).build().map(Arc::new).map(Some)
-        .map_err(|error| Error::InvalidConfiguration(error.to_string()))
-}
-
-fn marker_at(markers: &[Marker], bit_offset: u64) -> Result<usize> {
-    markers.binary_search_by_key(&bit_offset, Marker::bit_offset).map_err(|_| required_marker(bit_offset))
-}
-
-fn parse_header(data: &[u8], byte_offset: u64) -> Result<u8> {
-    let offset = usize::try_from(byte_offset).map_err(|_| offset_overflow())?;
-    let Some(header) = data.get(offset..offset.saturating_add(4)) else {
-        return Err(Error::Decode { bit_offset: byte_offset.saturating_mul(8), source: DecodeError::Truncated });
-    };
-    if &header[..3] != b"BZh" { return Err(Error::Decode { bit_offset: byte_offset * 8, source: DecodeError::InvalidMagic }); }
-    if !(b'1'..=b'9').contains(&header[3]) { return Err(Error::Decode { bit_offset: byte_offset * 8 + 24, source: DecodeError::InvalidLevel }); }
-    Ok(header[3] - b'0')
-}
-
-fn required_marker(bit_offset: u64) -> Error { Error::Decode { bit_offset, source: DecodeError::InvalidMagic } }
-
-fn offset_overflow() -> Error { Error::InvalidConfiguration("offset arithmetic overflow".into()) }

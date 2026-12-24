@@ -2,36 +2,16 @@ use std::{io::{Read, Seek, SeekFrom}, thread};
 
 use crabz2::{Level, compress};
 use fbz::{
-    BLOCK_MAGIC, BitReader, DecodeOptions, DecodeProgress, Error, Index, IndexedReader, MAX_DECODED_BLOCK, OutputSink, build_index, bz2_crc32,
-    combine_stream_crc, decode_block, decode_to_writer, decompress_bzip2, decompress_bzip2_to_writer_with_progress, output_pipe, scan,
+    BLOCK_MAGIC, DecodeOptions, DecodeProgress, Error, Index, IndexedReader, MAX_DECODED_BLOCK, OutputSink, build_index, bz2_crc32, combine_stream_crc,
+    decode_block, decode_to_writer, decompress_bzip2, decompress_bzip2_to_writer_with_progress, output_pipe, scan,
 };
 
 fn patterned(size: usize) -> Vec<u8> { (0..size).map(|index| ((index * 37 + index / 251) & 255) as u8).collect() }
-
-fn reference_bits(data: &[u8], offset: usize, count: usize) -> u64 {
-    (offset..offset + count).fold(0, |result, bit| (result << 1) | u64::from((data[bit / 8] >> (7 - bit % 8)) & 1))
-}
 
 fn append_bits(target: &mut Vec<bool>, value: u64, count: usize) { target.extend((0..count).rev().map(|shift| value >> shift & 1 != 0)); }
 
 fn pack(bits: &[bool]) -> Vec<u8> {
     bits.chunks(8).map(|chunk| chunk.iter().fold(0, |byte, &bit| (byte << 1) | u8::from(bit)) << (8 - chunk.len())).collect()
-}
-
-#[test]
-fn bitreader_reads_every_alignment_width_and_single_bit() {
-    let data = [0x12, 0x34, 0x56, 0x78, 0x9a, 0xbc, 0xde, 0xf0, 0x55];
-    for offset in 0..8 {
-        for count in 0..=64.min(data.len() * 8 - offset) {
-            let mut reader = BitReader::at(&data, offset as u64).unwrap();
-            assert_eq!(reader.read_bits(count as u8).unwrap(), reference_bits(&data, offset, count));
-            assert_eq!(reader.position(), (offset + count) as u64);
-        }
-    }
-    let mut reader = BitReader::new(&[0b1010_0001]);
-    let bits: Vec<_> = (0..8).map(|_| reader.read_bit().unwrap()).collect();
-    assert_eq!(bits, [true, false, true, false, false, false, false, true]);
-    assert!(matches!(reader.read_bit(), Err(Error::UnexpectedEof { .. })));
 }
 
 #[test]

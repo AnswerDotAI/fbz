@@ -74,57 +74,55 @@ fn usable_kind(path: &Path, skip: bool, quiet: bool, log_dir: bool) -> Result<Op
     Ok(Some(kind))
 }
 
+/// Unwrap a result from the directory walk. If `skip` is set, a permission error gives None.
+fn skip_walk<T>(res: std::result::Result<T, rgapi::RgApiError>, skip: bool, quiet: bool) -> Result<Option<T>> {
+    match res {
+        Ok(value) => Ok(Some(value)), Err(err) if !err.is_permission_denied() => Err(invalid(err.to_string())),
+        Err(err) if skip => { if !quiet { eprintln!("fbz: skipping unreadable {err}"); } Ok(None) }
+        Err(err) => Err(io::Error::new(ErrorKind::PermissionDenied, err.to_string()).into())
+    }
+}
+
 pub(super) fn select(inputs: &[String], filters: &Filters, output: &Path, quiet: bool) -> Result<Vec<PathInput>> {
+    let skip = filters.skip_unreadable;
+    let filtered = !filters.include.is_empty() || !filters.extension.is_empty();
     let output = (output != Path::new("-")).then(|| entry_path(output)).transpose()?;
     let mut entries = Vec::new();
     let mut names = HashSet::new();
     let mut stripped = false;
     for input in inputs {
         if input == "-" { return Err(invalid("stdin cannot be used as an archive entry")); }
-        let source = entry_path(Path::new(input))?;
-        if output.as_ref() == Some(&source) { return Err(invalid(format!("input and output are both {}", source.display()))); }
-        let Some(root_meta) = skip_denied(fs::symlink_metadata(&source), &source, filters.skip_unreadable, quiet)? else { continue };
-        let directory = root_meta.file_type().is_dir();
-        let name = if filters.strip_root {
-            if !directory { return Err(invalid(format!("--strip-root requires directory inputs: {}", Path::new(input).display()))); }
-            PathBuf::new()
-        } else { archive_name(Path::new(input))? };
-        stripped |= directory && name.as_os_str().is_empty();
-        if usable_kind(&source, filters.skip_unreadable, quiet, true)?.is_none() { continue; }
-        let walk = WalkOptions { roots: vec![source.clone()], hidden: true, ignore: filters.ignore, includes: filters.include.clone(),
-            excludes: filters.exclude.clone(), exts: filters.extension.iter().map(|ext| format!("*.{}", ext.trim_start_matches('.'))).collect(),
-            ..Default::default() };
-        let opts = FindOptions { walk, dirs: true, special_files: true, ..Default::default() };
+        let root = entry_path(Path::new(input))?;
+        if output.as_ref() == Some(&root) { return Err(invalid(format!("input and output are both {}", root.display()))); }
+        let Some(meta) = skip_denied(fs::symlink_metadata(&root), &root, skip, quiet)? else { continue };
+        if filters.strip_root && !meta.is_dir() { return Err(invalid(format!("--strip-root requires directory inputs: {input}"))); }
+        let name = if filters.strip_root { PathBuf::new() } else { archive_name(Path::new(input))? };
+        stripped |= name.as_os_str().is_empty();
+        if usable_kind(&root, skip, quiet, true)?.is_none() { continue; }
+        let walk = WalkOptions { roots: vec![root.clone()], hidden: true, ignore: filters.ignore, includes: filters.include.clone(),
+            excludes: filters.exclude.clone(), exts: filters.extension.clone(), ..Default::default() };
+        let options = FindOptions { walk, dirs: true, special_files: true, ..Default::default() };
+        let Some(found) = skip_walk(rgapi::find_iter(&options), skip, quiet)? else { continue };
         let mut paths = BTreeSet::new();
-        let iter = match rgapi::find_iter(&opts) {
-            Ok(iter) => iter,
-            Err(err) if filters.skip_unreadable && err.is_permission_denied() => { if !quiet { eprintln!("fbz: skipping unreadable {err}"); } continue; }
-            Err(err) if err.is_permission_denied() => return Err(io::Error::new(ErrorKind::PermissionDenied, err.to_string()).into()),
-            Err(err) => return Err(invalid(err.to_string())),
-        };
-        for path in iter {
-            let path = match path {
-                Ok(path) => path,
-                Err(err) if filters.skip_unreadable && err.is_permission_denied() => { if !quiet { eprintln!("fbz: skipping unreadable {err}"); } continue; }
-                Err(err) => return Err(invalid(err.to_string())),
-            };
-            if directory {
-                let full = source.join(&path);
-                if output.as_ref() == Some(&full) { continue; }
-                if usable_kind(&full, filters.skip_unreadable, quiet, false)?.is_none() { continue; }
-                paths.extend(path.ancestors().filter(|p| !name.as_os_str().is_empty() || !p.as_os_str().is_empty()).map(Path::to_path_buf));
-            } else { paths.insert(PathBuf::new()); }
+        // Keep an empty directory, unless a positive filter selects only its contents.
+        if meta.is_dir() && !filtered { paths.insert(PathBuf::new()); }
+        for path in found {
+            let Some(path) = skip_walk(path, skip, quiet)? else { continue };
+            if !meta.is_dir() { paths.insert(PathBuf::new()); continue; }
+            let full = root.join(&path);
+            if output.as_ref() != Some(&full) && usable_kind(&full, skip, quiet, false)?.is_some() { paths.extend(path.ancestors().map(Path::to_path_buf)); }
         }
-        // Keep empty input directories unless stripping the root or a positive filter selects only contents.
-        if directory && !name.as_os_str().is_empty() && filters.include.is_empty() && filters.extension.is_empty() { paths.insert(PathBuf::new()); }
         for path in paths {
-            let (source, archive_path) = if path.as_os_str().is_empty() { (source.clone(), name.clone()) } else { (source.join(&path), name.join(&path)) };
+            // Joining an empty path would add a trailing slash.
+            let join = |base: &Path| if path.as_os_str().is_empty() { base.to_path_buf() } else { base.join(&path) };
+            let archive_path = join(&name);
+            // A stripped root has no entry of its own.
+            if archive_path.as_os_str().is_empty() { continue; }
             if !names.insert(archive_path.clone()) { return Err(invalid(format!("duplicate archive path {}", archive_path.display()))); }
-            entries.push(PathInput { source, archive_path });
+            entries.push(PathInput { source: join(&root), archive_path });
         }
     }
-    let allow_empty = filters.skip_unreadable || (stripped && filters.include.is_empty() && filters.extension.is_empty());
-    if entries.is_empty() && !allow_empty { return Err(invalid("no archive entries matched the filters")); }
+    if entries.is_empty() && !skip && (filtered || !stripped) { return Err(invalid("no archive entries matched the filters")); }
     Ok(entries)
 }
 
