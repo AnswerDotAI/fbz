@@ -1,13 +1,13 @@
 //! Gzip framing and DEFLATE compression/decompression implemented in safe Rust.
 
 use crc32fast::Hasher;
-use serde::{Serialize, Serializer};
+#[cfg(feature = "serde")] use serde::{Serialize, Serializer};
 use std::{io, io::Write, sync::OnceLock};
 
 use crate::{
     DecodeOptions, DecodeProgress, EncodeOptions, Error, OutputSink, Result, WriterSink, cursor::Cursor,
     deflate::{DISTANCE_BASE, DISTANCE_EXTRA, LENGTH_BASE, LENGTH_EXTRA}, deflate_encode, history::extend_match,
-    pipeline::{Job, PipelineLimits, run_staged_ordered}
+    pipeline::{Job, PipelineLimits, StagedResults, run_staged_ordered}
 };
 
 const WINDOW_SIZE: usize = 32 * 1024;
@@ -26,32 +26,39 @@ impl BlockKind {
     pub fn as_str(self) -> &'static str { match self { Self::Stored => "stored", Self::FixedHuffman => "fixed", Self::DynamicHuffman => "dynamic" } }
 }
 
+#[cfg(feature = "serde")]
 impl Serialize for BlockKind {
     fn serialize<S: Serializer>(&self, serializer: S) -> std::result::Result<S::Ok, S::Error> { serializer.serialize_str(self.as_str()) }
 }
 
 /// Serialize header text, which gzip doesn't promise is UTF-8.
+#[cfg(feature = "serde")]
 fn lossy<S: Serializer>(text: &Option<Vec<u8>>, serializer: S) -> std::result::Result<S::Ok, S::Error> {
     text.as_deref().map(String::from_utf8_lossy).serialize(serializer)
 }
 
-#[derive(Clone, Debug, PartialEq, Eq, Serialize)]
+#[derive(Clone, Debug, PartialEq, Eq)]
+#[cfg_attr(feature = "serde", derive(Serialize))]
 pub struct Member {
-    pub compressed_start: u64, pub deflate_start: u64, pub compressed_end: u64, pub decoded_start: u64, #[serde(rename = "decoded_bytes")] pub decoded_len: u64,
-    pub expected_crc: u32, pub mtime: u32, pub extra_flags: u8, pub operating_system: u8, #[serde(serialize_with = "lossy")] pub name: Option<Vec<u8>>,
-    #[serde(serialize_with = "lossy")] pub comment: Option<Vec<u8>>
+    pub compressed_start: u64, pub deflate_start: u64, pub compressed_end: u64, pub decoded_start: u64,
+    #[cfg_attr(feature = "serde", serde(rename = "decoded_bytes"))] pub decoded_len: u64, pub expected_crc: u32, pub mtime: u32, pub extra_flags: u8,
+    pub operating_system: u8, #[cfg_attr(feature = "serde", serde(serialize_with = "lossy"))] pub name: Option<Vec<u8>>,
+    #[cfg_attr(feature = "serde", serde(serialize_with = "lossy"))] pub comment: Option<Vec<u8>>
 }
 
-#[derive(Clone, Debug, PartialEq, Eq, Serialize)]
+#[derive(Clone, Debug, PartialEq, Eq)]
+#[cfg_attr(feature = "serde", derive(Serialize))]
 pub struct Block {
-    pub member: u32, pub kind: BlockKind, #[serde(rename = "final")] pub final_block: bool, pub compressed_start_bit: u64, pub compressed_end_bit: u64,
-    pub decoded_start: u64, #[serde(rename = "decoded_bytes")] pub decoded_len: u64
+    pub member: u32, pub kind: BlockKind, #[cfg_attr(feature = "serde", serde(rename = "final"))] pub final_block: bool, pub compressed_start_bit: u64,
+    pub compressed_end_bit: u64, pub decoded_start: u64, #[cfg_attr(feature = "serde", serde(rename = "decoded_bytes"))] pub decoded_len: u64
 }
 
-#[derive(Clone, Debug, PartialEq, Eq, Serialize)]
+#[derive(Clone, Debug, PartialEq, Eq)]
+#[cfg_attr(feature = "serde", derive(Serialize))]
 pub struct Report {
-    #[serde(rename = "source_bytes")] pub source_len: u64, #[serde(rename = "decoded_bytes")] pub decoded_len: u64, pub members: Vec<Member>,
-    pub blocks: Vec<Block>, pub speculative_chunks: u64, pub fallback_chunks: u64
+    #[cfg_attr(feature = "serde", serde(rename = "source_bytes"))] pub source_len: u64,
+    #[cfg_attr(feature = "serde", serde(rename = "decoded_bytes"))] pub decoded_len: u64, pub members: Vec<Member>, pub blocks: Vec<Block>,
+    pub speculative_chunks: u64, pub fallback_chunks: u64
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -193,20 +200,18 @@ pub(crate) fn decompress_deflate_to_sink_with_options_and_progress(
     Ok(report)
 }
 
-#[derive(Clone, Copy)]
-enum InitialHistory { Empty, Unknown }
-
-struct MarkerOutput { marked: Vec<u16>, clean: Vec<u8>, clean_start: usize, history: InitialHistory, limit: usize, clean_mode: bool }
+struct MarkerOutput { marked: Vec<u16>, clean: Vec<u8>, clean_start: usize, limit: usize, clean_mode: bool, over_budget: bool }
 
 impl MarkerOutput {
-    fn new(history: InitialHistory, limit: usize) -> Self {
-        Self { marked: Vec::new(), clean: Vec::new(), clean_start: 0, history, limit, clean_mode: matches!(history, InitialHistory::Empty) }
-    }
+    fn new(limit: usize) -> Self { Self { marked: Vec::new(), clean: Vec::new(), clean_start: 0, limit, clean_mode: false, over_budget: false } }
 
     fn len(&self) -> usize { self.marked.len() + self.clean.len().saturating_sub(self.clean_start) }
 
-    fn ensure_capacity(&self, additional: usize) -> Result<()> {
-        if additional > self.limit.saturating_sub(self.len()) { return Err(invalid("parallel DEFLATE chunk exceeded its memory budget")); }
+    fn ensure_capacity(&mut self, additional: usize) -> Result<()> {
+        if additional > self.limit.saturating_sub(self.len()) {
+            self.over_budget = true;
+            return Err(invalid("parallel DEFLATE chunk exceeded its memory budget"));
+        }
         Ok(())
     }
 
@@ -247,8 +252,7 @@ impl DeflateOutput for MarkerOutput {
             return Ok(());
         }
 
-        let available = match self.history { InitialHistory::Empty => self.marked.len().min(WINDOW_SIZE), InitialHistory::Unknown => WINDOW_SIZE };
-        if distance == 0 || distance > available { return Err(invalid(format!("back-reference distance {distance} exceeds {available} available bytes"))); }
+        if distance == 0 || distance > WINDOW_SIZE { return Err(invalid(format!("back-reference distance {distance} exceeds {WINDOW_SIZE} available bytes"))); }
         self.marked.reserve(length);
         let append_start = self.marked.len();
         let mut copied = 0;
@@ -273,12 +277,15 @@ impl Segment {
     fn retained_bytes(&self) -> usize { self.marked.capacity() * size_of::<u16>() + self.clean.capacity() + self.blocks.capacity() * size_of::<Block>() }
 }
 
-fn decode_segment(data: &[u8], start_bit: usize, stop_bit: usize, history: InitialHistory, output_limit: usize) -> Result<Segment> {
-    let mut bits = Bits::at(data, start_bit)?;
-    let mut emitter = MarkerOutput::new(history, output_limit);
+enum SegmentError { Budget(Error), Invalid }
+
+fn decode_segment(data: &[u8], start_bit: usize, stop_bit: usize, output_limit: usize) -> std::result::Result<Segment, SegmentError> {
+    let mut bits = Bits::at(data, start_bit).map_err(|_| SegmentError::Invalid)?;
+    let mut emitter = MarkerOutput::new(output_limit);
     let mut blocks = Vec::new();
     let final_block = loop {
-        let final_block = decode_block(&mut bits, &mut emitter, 0, &mut blocks, &mut |_| {})?;
+        let final_block = decode_block(&mut bits, &mut emitter, 0, &mut blocks, &mut |_| {})
+            .map_err(|error| if emitter.over_budget { SegmentError::Budget(error) } else { SegmentError::Invalid })?;
         emitter.try_clean();
         if final_block { bits.align_byte(); break true; }
         if bits.position_bits() >= stop_bit && blocks.last().is_some_and(|block| block.kind == BlockKind::DynamicHuffman) { break false; }
@@ -297,8 +304,9 @@ fn run_gzip_job(data: &[u8], job: &GzipJob) -> Result<Segment> {
     loop {
         let start = find_dynamic_boundary(data, search, job.search_end)
             .ok_or_else(|| invalid_bit(job.search_start, "no decodable dynamic DEFLATE boundary found near the parallel grid point"))?;
-        match decode_segment(data, start, job.stop_bit, InitialHistory::Unknown, job.output_limit) {
-            Ok(segment) => return Ok(segment), Err(_) => search = start.saturating_add(1)
+        match decode_segment(data, start, job.stop_bit, job.output_limit) {
+            Ok(segment) => return Ok(segment), Err(SegmentError::Budget(error)) => return Err(error),
+            Err(SegmentError::Invalid) => search = start.saturating_add(1)
         }
     }
 }
@@ -426,6 +434,20 @@ impl<'a, W: OutputSink + ?Sized, P: FnMut(DecodeProgress) + ?Sized> SegmentCommi
         (self.progress)(DecodeProgress { compressed_bytes: compressed_end_bit.div_ceil(8) as u64, decoded_bytes: self.decoded_base + self.decoded });
         Ok(())
     }
+
+    fn decode_streaming(&mut self, data: &[u8], start_bit: usize, stop_bit: usize, predecessor: &[u8]) -> Result<(usize, bool, Vec<u8>)> {
+        let mut bits = Bits::at(data, start_bit)?;
+        let mut emitter = Emitter::with_history(self.output, self.decoded_base, self.decoded, predecessor);
+        let final_block = loop {
+            let final_block = decode_block(&mut bits, &mut emitter, self.member, self.blocks, &mut |progress| (self.progress)(progress))?;
+            if final_block { bits.align_byte(); break true; }
+            if bits.position_bits() >= stop_bit && self.blocks.last().is_some_and(|block| block.kind == BlockKind::DynamicHuffman) { break false; }
+        };
+        let (crc, decoded, window) = emitter.finish_window()?;
+        self.crc.combine(&crc);
+        self.decoded = decoded;
+        Ok((bits.position_bits(), final_block, window))
+    }
 }
 
 #[derive(Clone, Copy)]
@@ -440,11 +462,19 @@ fn decompress_deflate_stream(
     let threads = if end_byte - start_byte < MIN_PARALLEL_INPUT || options.memory_limit < PARALLEL_JOB_MEMORY { 1 } else { options.resolved_threads() };
     options.threads = threads;
     if threads == 1 { return decompress_deflate_serial_stream(data, start_byte, output, member, decoded_base, progress); }
-    let first_grid = start_byte.saturating_add(PARALLEL_GRID);
-    let initial_segment = match decode_segment(data, start_byte * 8, first_grid.min(end_byte) * 8, InitialHistory::Empty, PARALLEL_OUTPUT_LIMIT) {
-        Ok(segment) => segment, Err(_) => return decompress_deflate_serial_stream(data, start_byte, output, member, decoded_base, progress)
-    };
-    decompress_deflate_parallel_stream(data, start_byte, end_byte, output, options, threads, member, decoded_base, progress, initial_segment)
+    let mut blocks = Vec::new();
+    let mut committer = SegmentCommitter::new(member, decoded_base, output, &mut blocks, progress);
+    let first_stop = start_byte.saturating_add(PARALLEL_GRID).min(end_byte) * 8;
+    let (next_start, final_block, predecessor) = committer.decode_streaming(data, start_byte * 8, first_stop, &[])?;
+    if final_block {
+        let SegmentCommitter { decoded, crc, .. } = committer;
+        return Ok(DeflateReport { source_len: (end_byte - start_byte) as u64, compressed_end_bit: next_start as u64, decoded_len: decoded, crc: crc.finalize(),
+            blocks, speculative_chunks: 0, fallback_chunks: 0 });
+    }
+    if next_start >= end_byte * 8 { return Err(invalid_bit(next_start, "unexpected end of DEFLATE data")); }
+    let (compressed_end_bit, decoded_len, crc, speculative_chunks, fallback_chunks) =
+        decompress_deflate_parallel_stream(data, options, committer, next_start, predecessor)?;
+    Ok(DeflateReport { source_len: (end_byte - start_byte) as u64, compressed_end_bit, decoded_len, crc, blocks, speculative_chunks, fallback_chunks })
 }
 
 fn decompress_deflate_serial_stream(
@@ -459,67 +489,51 @@ fn decompress_deflate_serial_stream(
     Ok(DeflateReport { source_len: (data.len() - start_byte) as u64, compressed_end_bit, decoded_len, crc, blocks, speculative_chunks: 0, fallback_chunks: 0 })
 }
 
-#[allow(clippy::too_many_arguments)]
-fn decompress_deflate_parallel_stream(
-    data: &[u8], start_byte: usize, end_byte: usize, output: &mut impl OutputSink, options: DecodeOptions, threads: usize, member: u32, decoded_base: u64,
-    progress: &mut impl FnMut(DecodeProgress), initial_segment: Segment) -> Result<DeflateReport> {
-    let per_job = PARALLEL_JOB_MEMORY;
-    let output_limit = PARALLEL_OUTPUT_LIMIT;
+fn decompress_deflate_parallel_stream<W: OutputSink + ?Sized, P: FnMut(DecodeProgress) + ?Sized>(
+    data: &[u8], options: DecodeOptions, mut committer: SegmentCommitter<'_, W, P>, mut next_start: usize, mut predecessor: Vec<u8>
+) -> Result<(u64, u64, u32, u64, u64)> {
+    let end_byte = data.len();
+    let threads = options.threads;
     let horizon = threads.saturating_add(2);
-    let parallel_budget = options.memory_limit.min(per_job.saturating_mul(horizon));
-    let first_grid = start_byte.saturating_add(PARALLEL_GRID);
+    let parallel_budget = options.memory_limit.min(PARALLEL_JOB_MEMORY.saturating_mul(horizon));
     let mut jobs = Vec::new();
     let mut key = 1;
-    let mut grid = first_grid;
+    let mut grid = next_start / 8;
     while grid < end_byte {
-        jobs.push(Job { key, reservation: per_job, payload: GzipJob { search_start: grid * 8,
+        let search_start = if key == 1 { next_start } else { grid * 8 };
+        jobs.push(Job { key, reservation: PARALLEL_JOB_MEMORY, payload: GzipJob { search_start,
                 search_end: grid.saturating_add(2 * PARALLEL_GRID).min(end_byte) * 8, stop_bit: grid.saturating_add(PARALLEL_GRID).min(end_byte) * 8,
-                output_limit } });
+                output_limit: PARALLEL_OUTPUT_LIMIT } });
         key += 1;
         grid = grid.saturating_add(PARALLEL_GRID);
     }
 
-    let mut blocks = Vec::new();
-    let (compressed_end_bit, decoded_len, crc, speculative_chunks, fallback_chunks) = run_staged_ordered(
+    run_staged_ordered(
         threads, &jobs, PipelineLimits { memory: parallel_budget, active: horizon.saturating_mul(2) }, |job| run_gzip_job(data, job),
         |result| result.as_ref().map_or(0, Segment::retained_bytes), |task: ResolveTask| resolve_segment(task.segment, &task.predecessor), |results| {
-            let mut predecessor = Vec::new();
-            let mut committer = SegmentCommitter::new(member, decoded_base, output, &mut blocks, progress);
-            let mut key = 1;
-            let mut resolve_sequence = 0;
-            let mut next_resolve = 0;
-            let mut outstanding = 0;
-            let mut speculative_chunks = 0_u64;
-            let mut fallback_chunks = 0_u64;
-
-            let mut segment = initial_segment;
-            let mut next_start = segment.end_bit;
-            let mut final_block = segment.final_block;
-            let next_window = successor_window(&segment, &predecessor)?;
-            let resolved = resolve_segment(segment, &predecessor)?;
-            committer.commit(resolved)?;
-            predecessor = next_window;
+            let (mut key, mut resolve_sequence, mut next_resolve) = (1, 0, 0);
+            let (mut speculative_chunks, mut fallback_chunks) = (0_u64, 0_u64);
+            let mut final_block = false;
+            let mut drain_to = |target: usize, results: &mut StagedResults<'_, _, _, _>, committer: &mut SegmentCommitter<'_, W, P>| -> Result<()> {
+                while next_resolve < target {
+                    committer.commit(results.take_stage(next_resolve)??)?;
+                    next_resolve += 1;
+                }
+                Ok(())
+            };
 
             while !final_block {
-                let estimated_stop = start_byte.saturating_add((key + 1) * PARALLEL_GRID).min(end_byte) * 8;
+                while key <= jobs.len() && jobs[key - 1].payload.stop_bit <= next_start { key += 1; }
+                if key > jobs.len() { return Err(invalid_bit(next_start, "unexpected end of DEFLATE data")); }
+                results.discard_before(key);
+                let estimated_stop = jobs[key - 1].payload.stop_bit;
                 let (lease, speculative) = results.take_primary(key)?;
                 let accepted = matches!(&speculative, Ok(candidate) if candidate.start_bit == next_start);
                 if !accepted {
                     results.retire(lease);
                     fallback_chunks += 1;
-                    while outstanding != 0 {
-                        let resolved = results.take_stage(next_resolve)??;
-                        committer.commit(resolved)?;
-                        next_resolve += 1;
-                        outstanding -= 1;
-                    }
-                    segment = decode_segment(data, next_start, estimated_stop, InitialHistory::Unknown, output_limit)?;
-                    next_start = segment.end_bit;
-                    final_block = segment.final_block;
-                    let next_window = successor_window(&segment, &predecessor)?;
-                    let resolved = resolve_segment(segment, &predecessor)?;
-                    committer.commit(resolved)?;
-                    predecessor = next_window;
+                    drain_to(resolve_sequence, results, &mut committer)?;
+                    (next_start, final_block, predecessor) = committer.decode_streaming(data, next_start, estimated_stop, &predecessor)?;
                     key += 1;
                     continue;
                 }
@@ -532,28 +546,14 @@ fn decompress_deflate_parallel_stream(
                 results.submit(resolve_sequence, lease, ResolveTask { segment, predecessor })?;
                 predecessor = next_window;
                 resolve_sequence += 1;
-                outstanding += 1;
                 key += 1;
-
-                if outstanding >= threads {
-                    let resolved = results.take_stage(next_resolve)??;
-                    committer.commit(resolved)?;
-                    next_resolve += 1;
-                    outstanding -= 1;
-                }
+                drain_to(resolve_sequence.saturating_sub(threads - 1), results, &mut committer)?;
             }
 
-            while outstanding != 0 {
-                let resolved = results.take_stage(next_resolve)??;
-                committer.commit(resolved)?;
-                next_resolve += 1;
-                outstanding -= 1;
-            }
-
+            drain_to(resolve_sequence, results, &mut committer)?;
             let SegmentCommitter { decoded, crc, .. } = committer;
             Ok((next_start as u64, decoded, crc.finalize(), speculative_chunks, fallback_chunks))
-        })?;
-    Ok(DeflateReport { source_len: (end_byte - start_byte) as u64, compressed_end_bit, decoded_len, crc, blocks, speculative_chunks, fallback_chunks })
+        })
 }
 
 fn parse_header(data: &[u8], start: usize) -> Result<Header> {
@@ -816,12 +816,17 @@ trait DeflateOutput {
     fn copy(&mut self, distance: usize, length: usize) -> Result<()>;
 }
 
-struct Emitter<'a, W> { output: &'a mut W, buffer: Vec<u8>, history_len: usize, crc: Hasher, member_decoded: u64, decoded_base: u64 }
+struct Emitter<'a, W: ?Sized> { output: &'a mut W, buffer: Vec<u8>, history_len: usize, crc: Hasher, member_decoded: u64, decoded_base: u64 }
 
-impl<'a, W: OutputSink> Emitter<'a, W> {
-    fn new(output: &'a mut W, decoded_base: u64) -> Self {
+impl<'a, W: OutputSink + ?Sized> Emitter<'a, W> {
+    fn new(output: &'a mut W, decoded_base: u64) -> Self { Self::with_history(output, decoded_base, 0, &[]) }
+
+    fn with_history(output: &'a mut W, decoded_base: u64, member_decoded: u64, history: &[u8]) -> Self {
         // A flush can overshoot its target by a stored block, which is at most 64 KiB.
-        Self { output, buffer: Vec::with_capacity(HISTORY_COMPACT + 2 * OUTPUT_CHUNK), history_len: 0, crc: Hasher::new(), member_decoded: 0, decoded_base }
+        let mut buffer = Vec::with_capacity(HISTORY_COMPACT + 2 * OUTPUT_CHUNK);
+        let keep = history.len().min(WINDOW_SIZE);
+        buffer.extend_from_slice(&history[history.len() - keep..]);
+        Self { output, buffer, history_len: keep, crc: Hasher::new(), member_decoded, decoded_base }
     }
 
     fn decoded_position(&self) -> u64 { self.decoded_base + self.member_decoded }
@@ -841,7 +846,7 @@ impl<'a, W: OutputSink> Emitter<'a, W> {
     }
 
     fn copy_match(&mut self, distance: usize, length: usize) -> Result<()> {
-        let available = self.member_decoded.min(WINDOW_SIZE as u64) as usize;
+        let available = self.buffer.len().min(WINDOW_SIZE);
         if distance == 0 || distance > available { return Err(invalid(format!("back-reference distance {distance} exceeds {available} available bytes"))); }
         extend_match(&mut self.buffer, distance, length);
         self.member_decoded = self.member_decoded.checked_add(length as u64).ok_or_else(|| invalid("decoded offset overflow"))?;
@@ -866,9 +871,15 @@ impl<'a, W: OutputSink> Emitter<'a, W> {
     }
 
     fn finish(mut self) -> Result<(u32, u64)> { self.flush_pending()?; Ok((self.crc.finalize(), self.member_decoded)) }
+
+    fn finish_window(mut self) -> Result<(Hasher, u64, Vec<u8>)> {
+        self.flush_pending()?;
+        let keep = self.buffer.len().min(WINDOW_SIZE);
+        Ok((self.crc, self.member_decoded, self.buffer[self.buffer.len() - keep..].to_vec()))
+    }
 }
 
-impl<W: OutputSink> DeflateOutput for Emitter<'_, W> {
+impl<W: OutputSink + ?Sized> DeflateOutput for Emitter<'_, W> {
     fn total_decoded(&self) -> u64 { self.decoded_position() }
 
     fn emit(&mut self, byte: u8) -> Result<()> { self.emit_byte(byte) }

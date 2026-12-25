@@ -228,8 +228,8 @@ pub fn create_to_writer<W: Write + ?Sized>(inputs: &[PathInput], output: &mut W,
         let pool = thread_pool(options.resolved_threads(), "fbz-zip-encode")?;
         let jobs: Vec<_> = small.into_iter().enumerate().map(|(key, entry)| Job { key, reservation: small_reservation(entry), payload: entry }).collect();
         run_ordered(
-            &pool, &jobs, PipelineLimits { memory: options.memory_limit, active: options.resolved_threads() }, |entry| prepare(entry, options.level_or(6)),
-            |result| result.as_ref().map_or(0, |(_, bytes)| bytes.capacity()), |results| {
+            &pool, &jobs, PipelineLimits { memory: options.memory_limit, active: options.resolved_threads() },
+            |_: &mut (), entry| prepare(entry, options.level_or(6)), |result| result.as_ref().map_or(0, |(_, bytes)| bytes.capacity()), |results| {
                 for key in 0..jobs.len() { records.push(write_prepared(&mut output, results.take(key)??)?); }
                 Ok(())
             })?;

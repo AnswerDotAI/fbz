@@ -14,19 +14,21 @@ pub(crate) struct Job<T> { pub key: usize, pub reservation: usize, pub payload: 
 
 pub(crate) struct PipelineLimits { pub memory: usize, pub active: usize }
 
-struct State { next: usize, reserved: usize, active: usize, cancelled: bool }
+struct State { next: usize, min_key: usize, reserved: usize, active: usize, cancelled: bool }
 
 struct Budget { limit: usize, max_active: usize, state: Mutex<State>, wake: Condvar }
 
 impl Budget {
     fn new(limit: usize, max_active: usize) -> Self {
-        Self { limit, max_active, state: Mutex::new(State { next: 0, reserved: 0, active: 0, cancelled: false }), wake: Condvar::new() }
+        Self { limit, max_active, state: Mutex::new(State { next: 0, min_key: 0, reserved: 0, active: 0, cancelled: false }), wake: Condvar::new() }
     }
 
     fn next<T>(&self, jobs: &[Job<T>]) -> Option<usize> {
         let mut state = self.state.lock().unwrap_or_else(|error| error.into_inner());
         loop {
-            if state.cancelled || state.next >= jobs.len() { return None; }
+            if state.cancelled { return None; }
+            while state.next < jobs.len() && jobs[state.next].key < state.min_key { state.next += 1; }
+            if state.next >= jobs.len() { return None; }
             let reservation = jobs[state.next].reservation;
             if state.active < self.max_active && reservation <= self.limit.saturating_sub(state.reserved) {
                 let next = state.next;
@@ -46,10 +48,13 @@ impl Budget {
         self.wake.notify_all();
     }
 
-    fn retire(&self, retained: usize) {
+    fn retire(&self, retained: usize) { self.discard(0, retained, 1); }
+
+    fn discard(&self, min_key: usize, retained: usize, count: usize) {
         let mut state = self.state.lock().unwrap_or_else(|error| error.into_inner());
+        state.min_key = state.min_key.max(min_key);
         state.reserved = state.reserved.saturating_sub(retained);
-        state.active = state.active.saturating_sub(1);
+        state.active = state.active.saturating_sub(count);
         self.wake.notify_all();
     }
 
@@ -63,7 +68,7 @@ impl Budget {
 type Message<T> = (usize, usize, T);
 
 fn execute_job<T, O>(
-    index: usize, jobs: &[Job<T>], budget: &Budget, sender: &mpsc::Sender<Message<O>>, execute: &impl Fn(&T) -> O, retained_size: &impl Fn(&O) -> usize
+    index: usize, jobs: &[Job<T>], budget: &Budget, sender: &mpsc::Sender<Message<O>>, execute: impl FnOnce(&T) -> O, retained_size: &impl Fn(&O) -> usize
 ) -> bool {
     let job = &jobs[index];
     let value = execute(&job.payload);
@@ -72,15 +77,15 @@ fn execute_job<T, O>(
     if sender.send((job.key, retained, value)).is_ok() { true } else { budget.retire(retained); false }
 }
 
-pub(crate) struct OrderedResults<'a, T> { receiver: mpsc::Receiver<Message<T>>, ready: HashMap<usize, (usize, T)>, budget: &'a Budget }
+pub(crate) struct OrderedResults<'a, T> { receiver: mpsc::Receiver<Message<T>>, ready: HashMap<usize, (usize, T)>, min_key: usize, budget: &'a Budget }
 
 impl<T> OrderedResults<'_, T> {
     /// The result for `key` and the memory it holds, once it arrives.
     fn receive(&mut self, key: usize) -> Result<(usize, T)> {
         loop {
             if let Some(result) = self.ready.remove(&key) { return Ok(result); }
-            let (key, retained, value) = self.receiver.recv().map_err(|_| Error::InvalidConfiguration("parallel decoder stopped early".into()))?;
-            self.ready.insert(key, (retained, value));
+            let (received_key, retained, value) = self.receiver.recv().map_err(|_| Error::InvalidConfiguration("parallel decoder stopped early".into()))?;
+            if received_key < self.min_key { self.budget.retire(retained); } else { self.ready.insert(received_key, (retained, value)); }
         }
     }
 
@@ -91,16 +96,22 @@ impl<T> OrderedResults<'_, T> {
     }
 
     pub fn discard_before(&mut self, key: usize) {
-        let stale: Vec<_> = self.ready.keys().copied().filter(|&candidate| candidate < key).collect();
-        for candidate in stale {
-            let (retained, _) = self.ready.remove(&candidate).unwrap();
-            self.budget.retire(retained);
-        }
+        if key <= self.min_key { return; }
+        self.min_key = key;
+        let (mut retired, mut dropped) = (0, 0);
+        self.ready.retain(|&candidate, (retained, _)| {
+            if candidate < key {
+                retired += *retained;
+                dropped += 1;
+                false
+            } else { true }
+        });
+        self.budget.discard(key, retired, dropped);
     }
 }
 
-pub(crate) fn run_ordered<T, O, R>(
-    pool: &ThreadPool, jobs: &[Job<T>], limits: PipelineLimits, execute: impl Fn(&T) -> O + Sync, retained_size: impl Fn(&O) -> usize + Sync,
+pub(crate) fn run_ordered<T, S: Default, O, R>(
+    pool: &ThreadPool, jobs: &[Job<T>], limits: PipelineLimits, execute: impl Fn(&mut S, &T) -> O + Sync, retained_size: impl Fn(&O) -> usize + Sync,
     consume: impl FnOnce(&mut OrderedResults<'_, O>) -> Result<R>) -> Result<R> where T: Sync, O: Send {
     if jobs.iter().any(|job| job.reservation > limits.memory) {
         return Err(Error::InvalidConfiguration("a parallel job reservation exceeds the memory limit".into()));
@@ -110,10 +121,16 @@ pub(crate) fn run_ordered<T, O, R>(
     thread::scope(|scope| {
         let worker = scope.spawn(|| {
             pool.broadcast(|_| {
-                while let Some(index) = budget.next(jobs) { if !execute_job(index, jobs, &budget, &sender, &execute, &retained_size) { return; } }
+                let mut state = S::default();
+                while let Some(index) = budget.next(jobs) {
+                    if !execute_job(index, jobs, &budget, &sender, |payload| execute(&mut state, payload), &retained_size) { return; }
+                }
             });
         });
-        let result = { let mut results = OrderedResults { receiver, ready: HashMap::new(), budget: &budget }; consume(&mut results) };
+        let result = {
+            let mut results = OrderedResults { receiver, ready: HashMap::new(), min_key: 0, budget: &budget };
+            consume(&mut results)
+        };
         budget.cancel();
         worker.join().map_err(|_| Error::InvalidConfiguration("parallel decoder worker panicked".into()))?;
         result
@@ -126,6 +143,7 @@ impl Budget {
     fn try_next<T>(&self, jobs: &[Job<T>]) -> TryNext {
         let mut state = self.state.lock().unwrap_or_else(|error| error.into_inner());
         if state.cancelled { return TryNext::Cancelled; }
+        while state.next < jobs.len() && jobs[state.next].key < state.min_key { state.next += 1; }
         if state.next >= jobs.len() { return TryNext::Pending; }
         let reservation = jobs[state.next].reservation;
         if state.active >= self.max_active || reservation > self.limit.saturating_sub(state.reserved) { return TryNext::Pending; }
@@ -152,6 +170,8 @@ pub(crate) struct StagedResults<'a, O, S, Q> {
 
 impl<'a, O, S, Q> StagedResults<'a, O, S, Q> {
     pub fn take_primary(&mut self, key: usize) -> Result<(Lease, O)> { let (retained, value) = self.primary.receive(key)?; Ok((Lease { retained }, value)) }
+
+    pub fn discard_before(&mut self, key: usize) { self.primary.discard_before(key); }
 
     pub fn retire(&self, lease: Lease) { self.primary.budget.retire(lease.retained); }
 
@@ -208,7 +228,7 @@ pub(crate) fn run_staged_ordered<T, O, S, Q, R>(
             })
         }).collect();
         let result = {
-            let primary = OrderedResults { receiver: primary_receiver, ready: HashMap::new(), budget: &budget };
+            let primary = OrderedResults { receiver: primary_receiver, ready: HashMap::new(), min_key: 0, budget: &budget };
             let mut results = StagedResults { primary, stage_sender, stage_receiver, stage_ready: HashMap::new() };
             consume(&mut results)
         };

@@ -1,10 +1,12 @@
-use std::{io::{Read, Seek, SeekFrom}, thread};
+#[cfg(feature = "index")] use std::io::{Seek, SeekFrom};
+use std::{io::Read, thread};
 
 use crabz2::{Level, compress};
 use fbz::{
-    BLOCK_MAGIC, DecodeOptions, DecodeProgress, Error, Index, IndexedReader, MAX_DECODED_BLOCK, OutputSink, build_index, bz2_crc32, combine_stream_crc,
-    decode_block, decode_to_writer, decompress_bzip2, decompress_bzip2_to_writer_with_progress, output_pipe, scan,
+    BLOCK_MAGIC, DecodeOptions, DecodeProgress, Error, MAX_DECODED_BLOCK, OutputSink, bz2_crc32, combine_stream_crc, decode_block, decompress_bzip2,
+    decompress_bzip2_to_writer_with_progress, output_pipe, scan,
 };
+#[cfg(feature = "index")] use fbz::{Index, IndexedReader, build_index, decode_to_writer};
 
 fn patterned(size: usize) -> Vec<u8> { (0..size).map(|index| ((index * 37 + index / 251) & 255) as u8).collect() }
 
@@ -78,12 +80,17 @@ fn decodes_multiblock_progress_concatenated_bounded_and_rejects_crc_corruption()
     concat.extend_from_slice(&compress(&second, Level::BEST));
     let mut expected = first;
     expected.extend_from_slice(&second);
-    let mut output = Vec::new();
-    let index = decode_to_writer(&concat, &mut output, DecodeOptions::default()).unwrap();
-    assert_eq!(output, expected);
-    assert_eq!(index.streams.len(), 2);
-    assert_eq!(index.decoded_len, expected.len() as u64);
-    assert!(index.blocks.len() >= 3);
+    #[cfg(feature = "index")]
+    {
+        let mut output = Vec::new();
+        let index = decode_to_writer(&concat, &mut output, DecodeOptions::default()).unwrap();
+        assert_eq!(output, expected);
+        assert_eq!(index.streams.len(), 2);
+        assert_eq!(index.decoded_len, expected.len() as u64);
+        assert!(index.blocks.len() >= 3);
+    }
+    #[cfg(not(feature = "index"))]
+    assert_eq!(decompress_bzip2(&concat, DecodeOptions::default()).unwrap(), expected);
 
     let mut short_streams = Vec::new();
     let mut short_expected = Vec::new();
@@ -101,6 +108,7 @@ fn decodes_multiblock_progress_concatenated_bounded_and_rejects_crc_corruption()
     assert!(matches!(decompress_bzip2(&corrupt, DecodeOptions::default()), Err(Error::Decode { .. })));
 }
 
+#[cfg(feature = "index")]
 #[test]
 fn index_roundtrip_tamper_and_indexed_reader_seeking() {
     let source = compress(b"", Level::FASTEST);
