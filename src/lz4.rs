@@ -3,7 +3,7 @@
 use std::{borrow::Cow, hash::Hasher, io::{self, ErrorKind, Write}, ops::RangeInclusive};
 
 use rayon::{ThreadPool, prelude::*};
-use serde::{Serialize, Serializer};
+#[cfg(feature = "serde")] use serde::{Serialize, Serializer};
 use twox_hash::XxHash32;
 
 use crate::{DecodeOptions, DecodeProgress, Error, OutputSink, Result, WriterSink, cursor::Cursor, history::extend_match, pipeline::thread_pool};
@@ -24,27 +24,31 @@ pub enum BlockMode { Independent, Linked }
 
 impl BlockMode { pub fn as_str(self) -> &'static str { match self { Self::Independent => "independent", Self::Linked => "linked" } } }
 
+#[cfg(feature = "serde")]
 impl Serialize for BlockMode {
     fn serialize<S: Serializer>(&self, serializer: S) -> std::result::Result<S::Ok, S::Error> { serializer.serialize_str(self.as_str()) }
 }
 
-#[derive(Clone, Debug, PartialEq, Eq, Serialize)]
+#[derive(Clone, Debug, PartialEq, Eq)]
+#[cfg_attr(feature = "serde", derive(Serialize))]
 pub struct Frame {
-    pub compressed_start: u64, pub compressed_end: u64, pub decoded_start: u64, #[serde(rename = "decoded_bytes")] pub decoded_len: u64,
-    pub block_max_size: u32, pub block_mode: BlockMode, pub block_checksums: bool, pub content_checksum: bool, pub declared_content_size: Option<u64>,
-    pub first_block: usize, pub block_count: usize
+    pub compressed_start: u64, pub compressed_end: u64, pub decoded_start: u64,
+    #[cfg_attr(feature = "serde", serde(rename = "decoded_bytes"))] pub decoded_len: u64, pub block_max_size: u32, pub block_mode: BlockMode,
+    pub block_checksums: bool, pub content_checksum: bool, pub declared_content_size: Option<u64>, pub first_block: usize, pub block_count: usize
 }
 
-#[derive(Clone, Debug, PartialEq, Eq, Serialize)]
+#[derive(Clone, Debug, PartialEq, Eq)]
+#[cfg_attr(feature = "serde", derive(Serialize))]
 pub struct Block {
-    pub frame: u32, pub compressed_start: u64, pub compressed_end: u64, pub decoded_start: u64, #[serde(rename = "decoded_bytes")] pub decoded_len: u64,
-    pub stored: bool
+    pub frame: u32, pub compressed_start: u64, pub compressed_end: u64, pub decoded_start: u64,
+    #[cfg_attr(feature = "serde", serde(rename = "decoded_bytes"))] pub decoded_len: u64, pub stored: bool
 }
 
-#[derive(Clone, Debug, PartialEq, Eq, Serialize)]
+#[derive(Clone, Debug, PartialEq, Eq)]
+#[cfg_attr(feature = "serde", derive(Serialize))]
 pub struct Report {
-    #[serde(rename = "source_bytes")] pub source_len: u64, #[serde(rename = "decoded_bytes")] pub decoded_len: u64, pub frames: Vec<Frame>,
-    pub blocks: Vec<Block>
+    #[cfg_attr(feature = "serde", serde(rename = "source_bytes"))] pub source_len: u64,
+    #[cfg_attr(feature = "serde", serde(rename = "decoded_bytes"))] pub decoded_len: u64, pub frames: Vec<Frame>, pub blocks: Vec<Block>
 }
 
 #[derive(Debug)]

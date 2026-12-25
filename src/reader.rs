@@ -22,7 +22,7 @@ pub struct Reader { pipe: Option<PipeReader>, result: Option<Receiver<Result<()>
 impl Reader {
     /// Open a bzip2, gzip, or LZ4 file and start its decoder coordinator.
     ///
-    /// This opens and memory-maps only the compressed source. Format and option errors are returned here; compressed-data errors are returned later by `Read::read` as the stream is consumed.
+    /// This opens only the compressed source (memory-mapping it when the `mmap` feature is enabled). Format and option errors are returned here; compressed-data errors are returned later by `Read::read` as the stream is consumed.
     pub fn open(path: impl AsRef<Path>, options: DecodeOptions) -> Result<Self> {
         let options = options.validate()?;
         let path = path.as_ref();

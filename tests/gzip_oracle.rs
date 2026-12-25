@@ -60,7 +60,11 @@ fn large_stored_gzip_matches_oracle() {
 #[test]
 #[cfg(not(debug_assertions))]
 fn parallel_dynamic_gzip_matches_oracle() {
-    let mut plain = random_nibbles(40 * 1024 * 1024);
+    let mut plain = vec![0_u8; 10 * 1024 * 1024];
+    plain.extend(random_nibbles(20 * 1024 * 1024));
+    plain.extend(std::iter::repeat_n(0_u8, 16 * 1024 * 1024));
+    plain.extend(random_bytes(3 * 1024 * 1024));
+    plain.extend(random_nibbles(20 * 1024 * 1024));
     let mut encoded = compress(&plain);
     let stored = random_bytes(20 * 1024 * 1024);
     encoded.extend(compress(&stored));
@@ -70,6 +74,7 @@ fn parallel_dynamic_gzip_matches_oracle() {
     let mut decoded = Vec::new();
     let report = gzip::decompress_to_writer_with_options(&encoded, &mut decoded, options).unwrap();
     assert!(report.speculative_chunks > 0);
+    assert!(report.fallback_chunks > 0);
     assert_eq!(report.members.len(), 2);
     assert_eq!(decoded, plain);
 }

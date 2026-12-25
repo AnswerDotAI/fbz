@@ -65,11 +65,11 @@ curl -fsSL "https://github.com/AnswerDotAI/fbz/releases/latest/download/fbz-linu
 
 Python 3.11 and later are supported. Prebuilt wheels target Linux on x86-64 and ARM64, and macOS on ARM64. macOS Intel is best-effort and can build from source.
 
-Install the native CLI or add the Rust library from crates.io:
+Install the native CLI or add the minimal Rust codec library from crates.io:
 
 ```bash
 cargo install fbz
-cargo add fbz
+cargo add fbz --no-default-features
 ```
 
 ## CLI
@@ -231,6 +231,15 @@ assert result.blocks[0].bit_offset == 32
 Scan results are deliberately untrusted candidates. Use `test`, `decompress`, `build_index`, or successfully exhaust a streaming reader when validation is required.
 
 ## Rust
+
+Add `fbz` with `default-features = false` for the minimal pure-Rust parallel codec library (bzip2, gzip/raw-DEFLATE, LZ4, and streaming ZIP creation; only `rayon`, `crc32fast`, and `twox-hash`):
+
+```toml
+[dependencies]
+fbz = { version = "0.1.22", default-features = false }
+```
+
+Optional Cargo features add heavier capabilities when needed: `mmap` (`memmap2` for memory-mapped `Source::open`, otherwise `std::fs::read`), `index` (`blake3` for persistent bzip2 `Index` and `IndexedReader`), `serde` (`Serialize` on codec reports and indexes), and `cli` (enabled by default so `cargo install fbz` builds the executable and archive tools).
 
 The streaming API accepts any `Write` destination and uses the serial fast path when `threads` is one:
 

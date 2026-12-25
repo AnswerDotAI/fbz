@@ -21,6 +21,9 @@ jobs:
       - uses: AnswerDotAI/workflows/setup-uv@master
         with:
           python-version: '3.13'
+      - run: cargo check -p fbz --no-default-features
+      - run: cargo check -p fbz --no-default-features --features mmap,index
+      - run: cargo test -p fbz --release --no-default-features -- --test-threads=1
       - run: cargo test --release -- --test-threads=1
       - run: cargo check --all-features
       - run: cargo package -p fbz

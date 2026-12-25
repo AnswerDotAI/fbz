@@ -79,13 +79,15 @@ The bzip2 decoder is safe scalar Rust designed for LLVM auto-vectorisation. Huff
 ```bash
 cargo develop
 cargo test --release
+cargo test -p fbz --release --no-default-features
 cargo check
+cargo check -p fbz --no-default-features
 cargo package -p fbz
 pytest -q
 ship-rs-build
 ```
 
-The published `fbz` crate has no Python dependency. The unpublished `fbz-py` crate in `py/` builds the extension. `cargo develop` installs the extension and native CLI into the active venv using the `release` profile (`[tool.fastws] dev-profile = "release"`), sharing `target/release/` with `cargo build --release` and `cargo test --release`. The shared `fastws.build_backend` stages native executables for wheel builds.
+The published `fbz` crate has no Python dependency. Default features enable `cli` so `cargo install fbz` builds the executable; `default-features = false` gives the minimal pure-Rust parallel codec library (`rayon`, `crc32fast`, and `twox-hash` only), with optional `mmap`, `index`, `serde`, and `cli` features. The unpublished `fbz-py` crate in `py/` depends on `fbz` with `default-features = false, features = ["mmap", "index"]`. `cargo develop` installs the extension and native CLI into the active venv using the `release` profile (`[tool.fastws] dev-profile = "release"`), sharing `target/release/` with `cargo build --release` and `cargo test --release`. The shared `fastws.build_backend` stages native executables for wheel builds.
 
 Run `cargo fastfmt` after Rust edits and `chkstyle` after Python edits once tests pass.
 

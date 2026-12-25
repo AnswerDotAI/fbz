@@ -1,4 +1,4 @@
-use serde::{Serialize, Serializer};
+#[cfg(feature = "serde")] use serde::{Serialize, Serializer};
 use std::{fs, path::Path};
 
 use crate::{Error, Result, cursor::Cursor};
@@ -7,25 +7,30 @@ const MAGIC: &[u8; 8] = b"FBZ2IDX\0";
 const VERSION: u32 = 1;
 const CHECKSUM_LEN: usize = 32;
 
-#[derive(Clone, Debug, PartialEq, Eq, Serialize)]
+#[derive(Clone, Debug, PartialEq, Eq)]
+#[cfg_attr(feature = "serde", derive(Serialize))]
 pub struct BlockIndex {
-    pub compressed_start_bit: u64, pub compressed_end_bit: u64, pub decoded_start: u64, #[serde(rename = "decoded_bytes")] pub decoded_len: u64,
-    pub expected_crc: u32, pub stream: u64
+    pub compressed_start_bit: u64, pub compressed_end_bit: u64, pub decoded_start: u64,
+    #[cfg_attr(feature = "serde", serde(rename = "decoded_bytes"))] pub decoded_len: u64, pub expected_crc: u32, pub stream: u64
 }
 
-#[derive(Clone, Debug, PartialEq, Eq, Serialize)]
+#[derive(Clone, Debug, PartialEq, Eq)]
+#[cfg_attr(feature = "serde", derive(Serialize))]
 pub struct StreamIndex {
-    #[serde(rename = "header_byte")] pub compressed_header_byte: u64, pub block_size_100k: u8, pub first_block: u64, pub block_count: u64,
-    pub decoded_start: u64, #[serde(rename = "decoded_bytes")] pub decoded_len: u64, pub eos_bit: u64,
-    #[serde(rename = "expected_crc")] pub expected_stream_crc: u32
+    #[cfg_attr(feature = "serde", serde(rename = "header_byte"))] pub compressed_header_byte: u64, pub block_size_100k: u8, pub first_block: u64,
+    pub block_count: u64, pub decoded_start: u64, #[cfg_attr(feature = "serde", serde(rename = "decoded_bytes"))] pub decoded_len: u64, pub eos_bit: u64,
+    #[cfg_attr(feature = "serde", serde(rename = "expected_crc"))] pub expected_stream_crc: u32
 }
 
+#[cfg(feature = "serde")]
 fn hex<S: Serializer>(hash: &[u8; 32], serializer: S) -> std::result::Result<S::Ok, S::Error> { serializer.collect_str(&blake3::Hash::from(*hash)) }
 
-#[derive(Clone, Debug, PartialEq, Eq, Serialize)]
+#[derive(Clone, Debug, PartialEq, Eq)]
+#[cfg_attr(feature = "serde", derive(Serialize))]
 pub struct Index {
-    #[serde(rename = "source_bytes")] pub source_len: u64, #[serde(serialize_with = "hex")] pub source_hash: [u8; 32],
-    #[serde(rename = "decoded_bytes")] pub decoded_len: u64, pub streams: Vec<StreamIndex>, pub blocks: Vec<BlockIndex>
+    #[cfg_attr(feature = "serde", serde(rename = "source_bytes"))] pub source_len: u64,
+    #[cfg_attr(feature = "serde", serde(serialize_with = "hex"))] pub source_hash: [u8; 32],
+    #[cfg_attr(feature = "serde", serde(rename = "decoded_bytes"))] pub decoded_len: u64, pub streams: Vec<StreamIndex>, pub blocks: Vec<BlockIndex>
 }
 
 impl Index {
