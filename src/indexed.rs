@@ -1,11 +1,11 @@
 use io::ErrorKind;
 use std::{collections::{HashMap, VecDeque}, io::{self, Read, Seek, SeekFrom}, path::Path};
 
-use crate::{DecodeOptions, Error, Index, Result, Source, build_index, decode_block};
+use crate::{DecodeOptions, Error, Index, Result, Source, build_index, decoder::Decoder};
 
 pub const DEFAULT_CACHE_LIMIT: usize = 64 * 1024 * 1024;
 
-pub struct IndexedReader { source: Source, index: Index, position: u64, cache: BlockCache }
+pub struct IndexedReader { source: Source, index: Index, position: u64, cache: BlockCache, decoder: Decoder }
 
 impl IndexedReader {
     pub fn open(path: impl AsRef<Path>, options: DecodeOptions) -> Result<Self> { Self::from_source(Source::open(path)?, None, options, DEFAULT_CACHE_LIMIT) }
@@ -26,7 +26,7 @@ impl IndexedReader {
 
     pub fn from_source(source: Source, index: Option<Index>, options: DecodeOptions, cache_limit: usize) -> Result<Self> {
         let index = match index { Some(index) => index, None => build_index(source.as_slice(), options)? };
-        Ok(Self { source, index, position: 0, cache: BlockCache::new(cache_limit) })
+        Ok(Self { source, index, position: 0, cache: BlockCache::new(cache_limit), decoder: Decoder::default() })
     }
 
     pub fn index(&self) -> &Index { &self.index }
@@ -52,7 +52,8 @@ impl IndexedReader {
             return Ok(count);
         }
         let stream = &self.index.streams[block.stream as usize];
-        let decoded = decode_block(self.source.as_slice(), block.compressed_start_bit, block.compressed_end_bit, stream.block_size_100k, block.expected_crc)?;
+        let decoded = self.decoder.decode_checked(
+            self.source.as_slice(), block.compressed_start_bit, block.compressed_end_bit, stream.block_size_100k, block.expected_crc)?;
         if decoded.len() as u64 != block.decoded_len { return Err(Error::InvalidIndex("decoded block length does not match index".into())); }
         let count = output.len().min(decoded.len() - offset);
         output[..count].copy_from_slice(&decoded[offset..offset + count]);
@@ -66,7 +67,7 @@ impl Read for IndexedReader {
         let requested = output.len();
         while !output.is_empty() && self.position < self.index.decoded_len {
             let number = self.block_number(self.position).ok_or_else(|| io::Error::new(ErrorKind::InvalidData, "index has a decoded gap"))?;
-            let count = self.read_block_part(number, output).map_err(io::Error::other)?;
+            let count = self.read_block_part(number, output).map_err(Error::into_io)?;
             if count == 0 { return Err(io::Error::new(ErrorKind::InvalidData, "decoder made no progress")); }
             self.position += count as u64;
             output = &mut output[count..];

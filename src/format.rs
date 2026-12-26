@@ -30,50 +30,54 @@ pub struct ScanResult { pub streams: Vec<StreamHeaderCandidate>, pub blocks: Vec
 
 pub fn scan(data: &[u8]) -> Result<ScanResult> { if !is_stream_header(data, 0) { return Err(Error::InvalidStreamHeader); } Ok(scan_range(data, 0, data.len())) }
 
-pub(crate) fn scan_with_pool(data: &[u8], pool: &ThreadPool, mut cancelled: impl FnMut() -> bool) -> Result<ScanResult> {
+pub(crate) fn scan_with_pool(data: &[u8], pool: &ThreadPool, mut cancelled: impl FnMut() -> bool) -> Result<Vec<u64>> {
     if !is_stream_header(data, 0) { return Err(Error::InvalidStreamHeader); }
     let cancellation_error = || Error::Io(io::Error::new(ErrorKind::BrokenPipe, "output reader stopped reading"));
     let chunks = data.len().div_ceil(SCAN_CHUNK);
-    let mut result = ScanResult { streams: Vec::new(), blocks: Vec::new(), stream_ends: Vec::new() };
+    let mut blocks = Vec::new();
     let wave = pool.current_num_threads().max(1);
     for first in (0..chunks).step_by(wave) {
         if cancelled() { return Err(cancellation_error()); }
         let end = first.saturating_add(wave).min(chunks);
-        let partial: Vec<_> = pool
-            .install(|| (first..end).into_par_iter().map(|chunk| scan_range(data, chunk * SCAN_CHUNK, ((chunk + 1) * SCAN_CHUNK).min(data.len()))).collect());
-        for mut chunk in partial {
-            result.streams.append(&mut chunk.streams);
-            result.blocks.append(&mut chunk.blocks);
-            result.stream_ends.append(&mut chunk.stream_ends);
-        }
+        let partial: Vec<_> = pool.install(|| {
+            (first..end).into_par_iter().map(|chunk| {
+                let mut offsets = Vec::new();
+                scan_markers::<false>(data, chunk * SCAN_CHUNK, ((chunk + 1) * SCAN_CHUNK).min(data.len()), |bit| offsets.push(bit), |_| {});
+                offsets
+            }).collect()
+        });
+        for mut chunk in partial { blocks.append(&mut chunk); }
     }
-    if cancelled() { Err(cancellation_error()) } else { Ok(result) }
+    if cancelled() { Err(cancellation_error()) } else { Ok(blocks) }
 }
 
 fn scan_range(data: &[u8], start: usize, end: usize) -> ScanResult {
     let streams = (start..end).filter(|&offset| is_stream_header(data, offset))
         .map(|offset| StreamHeaderCandidate { byte_offset: offset as u64, block_size_100k: data[offset + 3] - b'0' }).collect();
-    let mut blocks = Vec::new();
-    let mut stream_ends = Vec::new();
+    let (mut blocks, mut stream_ends) = (Vec::new(), Vec::new());
+    scan_markers::<true>(data, start, end, |bit| {
+        if let Ok(block) = parse_block(data, bit) { blocks.push(block); }
+    }, |bit| {
+        if let Ok(end) = parse_end(data, bit) { stream_ends.push(end); }
+    });
+    ScanResult { streams, blocks, stream_ends }
+}
 
-    if data.len() < 7 || start >= end { return ScanResult { streams, blocks, stream_ends }; }
-
+fn scan_markers<const FULL: bool>(data: &[u8], start: usize, end: usize, mut on_block: impl FnMut(u64), mut on_end: impl FnMut(u64)) {
+    if data.len() < 7 || start >= end { return; }
     let mut window = (start..start + 7).fold(0_u64, |word, offset| (word << 8) | u64::from(byte_at(data, offset)));
     for byte_offset in start..end {
-        let mut shifts = BLOCK_PREFIX[(window >> 48) as usize] | END_PREFIX[(window >> 48) as usize];
+        let prefix = (window >> 48) as usize;
+        let mut shifts = if FULL { BLOCK_PREFIX[prefix] | END_PREFIX[prefix] } else { BLOCK_PREFIX[prefix] };
         while shifts != 0 {
             let shift = shifts.trailing_zeros();
             shifts &= shifts - 1;
             let marker = (window >> (8 - shift)) & MAGIC_MASK;
             let bit_offset = byte_offset as u64 * 8 + u64::from(shift);
-            if marker == BLOCK_MAGIC {
-                if let Ok(block) = parse_block(data, bit_offset) { blocks.push(block); }
-            } else if marker == END_MAGIC && let Ok(end) = parse_end(data, bit_offset) { stream_ends.push(end); }
+            if marker == BLOCK_MAGIC { on_block(bit_offset); } else if FULL && marker == END_MAGIC { on_end(bit_offset); }
         }
         window = ((window << 8) & WINDOW_MASK) | u64::from(byte_at(data, byte_offset + 7));
     }
-
-    ScanResult { streams, blocks, stream_ends }
 }
 
 const fn prefix_table(magic: u64) -> [u8; 256] {

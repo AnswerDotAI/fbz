@@ -161,7 +161,8 @@ fn decodes_stored_fixed_dynamic_concatenated_headers_and_varied_levels() {
     expected.extend_from_slice(&second);
     let mut output = Vec::new();
     let mut reports = Vec::new();
-    let report = gzip::decompress_to_writer_with_progress(&concat, &mut output, |progress| reports.push(progress)).unwrap();
+    let report =
+        gzip::decompress_to_writer_with_options_and_progress(&concat, &mut output, DecodeOptions::default(), |progress| reports.push(progress)).unwrap();
     assert_eq!(output, expected);
     assert_eq!(report.members.len(), 2);
     assert_eq!(reports.last(), Some(&DecodeProgress { compressed_bytes: concat.len() as u64, decoded_bytes: expected.len() as u64 }));

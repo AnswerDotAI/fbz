@@ -1,11 +1,11 @@
-#[cfg(feature = "index")] use std::io;
-use std::{io::Write, mem, thread};
+#[cfg(feature = "index")] use std::io::{self, Write};
+use std::{mem, thread};
 
 use crate::{
-    BLOCK_MAGIC, DecodeError, DecodeFormat, END_MAGIC, Error, MAX_DECODED_BLOCK, OutputSink, Result, WriterSink, combine_stream_crc,
+    BLOCK_MAGIC, DecodeError, DecodeFormat, END_MAGIC, Error, MAX_DECODED_BLOCK, OutputSink, Result, combine_stream_crc,
     decoder::{Bits, DecodedBlock, Decoder, decode_error}, format::scan_with_pool, pipeline::{Job, PipelineLimits, run_ordered, thread_pool}
 };
-#[cfg(feature = "index")] use crate::{BlockIndex, Index, StreamIndex};
+#[cfg(feature = "index")] use crate::{BlockIndex, Index, StreamIndex, WriterSink};
 
 pub const DEFAULT_MEMORY_LIMIT: usize = 1024 * 1024 * 1024;
 
@@ -35,25 +35,9 @@ impl DecodeOptions {
     }
 }
 
-pub fn decompress(data: &[u8], options: DecodeOptions) -> Result<Vec<u8>> {
-    let mut output = Vec::new();
-    decompress_to_writer(data, &mut output, options)?;
-    Ok(output)
-}
-
-/// Decode to a streaming output. A one-thread request uses the same pure-Rust block codec without the indexing/speculation overhead.
-pub fn decompress_to_writer(data: &[u8], output: &mut impl Write, options: DecodeOptions) -> Result<()> {
-    decompress_to_writer_with_progress(data, output, options, |_| {})
-}
-
-pub fn decompress_to_writer_with_progress(data: &[u8], output: &mut impl Write, options: DecodeOptions, progress: impl FnMut(DecodeProgress)) -> Result<()> {
-    let mut output = WriterSink::new(output);
-    decompress_to_sink_with_progress(data, &mut output, options, progress)
-}
-
 /// Decode into an output that can take ownership of completed chunks.
-#[doc(hidden)]
-pub fn decompress_to_sink_with_progress(data: &[u8], output: &mut impl OutputSink, options: DecodeOptions, progress: impl FnMut(DecodeProgress)) -> Result<()> {
+pub(crate) fn decompress_to_sink_with_progress(
+    data: &[u8], output: &mut impl OutputSink, options: DecodeOptions, progress: impl FnMut(DecodeProgress)) -> Result<()> {
     decode(data, output, options, progress).map(drop)
 }
 
@@ -74,8 +58,16 @@ pub fn decode_to_writer(data: &[u8], output: &mut impl Write, options: DecodeOpt
 /// Decode a complete bzip2 input, return its index, and report completed work.
 #[cfg(feature = "index")]
 pub fn decode_to_writer_with_progress(data: &[u8], output: &mut impl Write, options: DecodeOptions, progress: impl FnMut(DecodeProgress)) -> Result<Index> {
-    let (decoded_len, streams, blocks) = decode(data, &mut WriterSink::new(output), options, progress)?;
+    let (decoded_len, streams, blocks) = decode_layout_with_progress(data, output, options, progress)?;
     Ok(Index::new(data, decoded_len, streams, blocks))
+}
+
+/// Decode a complete bzip2 input and return its validated stream/block layout without hashing the source.
+#[cfg(feature = "index")]
+#[doc(hidden)]
+pub fn decode_layout_with_progress(
+    data: &[u8], output: &mut impl Write, options: DecodeOptions, progress: impl FnMut(DecodeProgress)) -> Result<(u64, Vec<StreamIndex>, Vec<BlockIndex>)> {
+    decode(data, &mut WriterSink::new(output), options, progress)
 }
 
 #[cfg(feature = "index")] type Decoded = (u64, Vec<StreamIndex>, Vec<BlockIndex>);
@@ -84,34 +76,42 @@ pub fn decode_to_writer_with_progress(data: &[u8], output: &mut impl Write, opti
 /// The first block follows the 32-bit header.
 const FIRST_BLOCK: u64 = 32;
 
+fn has_more_blocks(data: &[u8], bit: u64) -> bool {
+    Bits::at(data, bit).and_then(|mut bits| Ok((bits.magic()?, bits.position())))
+        .is_ok_and(|(magic, after_magic)| magic == BLOCK_MAGIC || (magic == END_MAGIC && after_magic.saturating_add(32).div_ceil(8) < data.len() as u64))
+}
+
 fn decode(data: &[u8], output: &mut impl OutputSink, options: DecodeOptions, progress: impl FnMut(DecodeProgress)) -> Result<Decoded> {
     let options = options.validate()?;
+    let first_level = parse_header(data, 0)?;
     let threads = options.resolved_threads();
-    if threads == 1 {
+    if threads == 1 || !has_more_blocks(data, FIRST_BLOCK) {
         let mut decoder = Decoder::default();
         return assemble(data, output, progress, |start, level| decoder.block(data, start, level));
     }
 
     // Emit the first block without waiting for a scan of the whole input.
     let mut first = None;
-    if Bits::at(data, FIRST_BLOCK).and_then(|mut bits| bits.magic()).is_ok_and(|magic| magic == BLOCK_MAGIC) {
-        let mut block = Decoder::default().block(data, FIRST_BLOCK, parse_header(data, 0)?)?;
-        output.write_owned_from(mem::take(&mut block.output), 0)?;
+    if Bits::at(data, FIRST_BLOCK).and_then(|mut bits| bits.magic()).ok() == Some(BLOCK_MAGIC) {
+        let mut block = Decoder::default().block(data, FIRST_BLOCK, first_level)?;
+        let end_bit = block.end_bit;
+        if !block.output.is_empty() { output.write_owned_from(mem::take(&mut block.output), 0)?; }
         first = Some(block);
+        if !has_more_blocks(data, end_bit) { return assemble(data, output, progress, |_, _| Ok(first.take().unwrap())); }
     }
 
     // The scan can also match compressed data that only looks like a marker. `assemble` follows the real blocks and skips the rest.
     let pool = thread_pool(threads, "fbz")?;
-    let candidates = scan_with_pool(data, &pool, || output.is_cancelled())?.blocks;
+    let candidates = scan_with_pool(data, &pool, || output.is_cancelled())?;
     if candidates.len() > data.len() / 16 + 64 { return Err(Error::InvalidConfiguration("input contains too many speculative markers".into())); }
-    let jobs: Vec<_> = candidates.iter().enumerate().filter(|(_, block)| first.is_none() || block.bit_offset != FIRST_BLOCK)
-        .map(|(key, block)| Job { key, reservation: MAX_DECODED_BLOCK, payload: block.bit_offset }).collect();
+    let jobs: Vec<_> = candidates.iter().enumerate().filter(|&(_, &bit)| first.is_none() || bit != FIRST_BLOCK)
+        .map(|(key, &bit)| Job { key, reservation: MAX_DECODED_BLOCK, payload: bit }).collect();
     run_ordered(
         &pool, &jobs, PipelineLimits { memory: options.memory_limit, active: usize::MAX }, |decoder: &mut Decoder, &start| decoder.block(data, start, 9),
         |block| block.as_ref().map_or(0, |block| block.output.len()), |results| {
             assemble(data, output, progress, |start, _| {
                 if start == FIRST_BLOCK && let Some(first) = first.take() { return Ok(first); }
-                let key = candidates.binary_search_by_key(&start, |block| block.bit_offset).map_err(|_| decode_error(start, DecodeError::Truncated))?;
+                let key = candidates.binary_search(&start).map_err(|_| decode_error(start, DecodeError::Truncated))?;
                 results.discard_before(key);
                 results.take(key)?
             })
@@ -135,7 +135,7 @@ fn assemble(
             match bits.magic()? { BLOCK_MAGIC => (), END_MAGIC => break start, _ => return Err(decode_error(start, DecodeError::InvalidMagic)) }
             let block = decode_block(start, level)?;
             if block.encoded_len > usize::from(level) * 100_000 { return Err(decode_error(start, DecodeError::BlockOverflow)); }
-            output.write_owned_from(block.output, 0)?;
+            if !block.output.is_empty() { output.write_owned_from(block.output, 0)?; }
             #[cfg(feature = "index")]
             blocks.push(BlockIndex { compressed_start_bit: start, compressed_end_bit: block.end_bit, decoded_start: decoded_len, decoded_len: block.decoded_len,
                 expected_crc: block.crc, stream: streams.len() as u64 });

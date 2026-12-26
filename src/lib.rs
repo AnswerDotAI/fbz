@@ -27,11 +27,9 @@ pub mod zip;
 
 pub use bz2_encode::{EncodeReport as Bzip2EncodeReport, Encoder as Bzip2Encoder, compress as compress_bzip2, compress_to_writer as compress_bzip2_to_writer};
 pub use crc::{bz2_crc32, combine_stream_crc};
-pub use decode::{
-    DEFAULT_MEMORY_LIMIT, DecodeOptions, DecodeProgress, decompress as decompress_bzip2, decompress_to_sink_with_progress,
-    decompress_to_writer as decompress_bzip2_to_writer, decompress_to_writer_with_progress as decompress_bzip2_to_writer_with_progress,
-};
-#[cfg(feature = "index")] pub use decode::{build_index, build_index_with_progress, decode_to_writer, decode_to_writer_with_progress};
+pub use decode::{DEFAULT_MEMORY_LIMIT, DecodeOptions, DecodeProgress};
+#[cfg(feature = "index")]
+pub use decode::{build_index, build_index_with_progress, decode_layout_with_progress, decode_to_writer, decode_to_writer_with_progress};
 pub use decoder::{MAX_DECODED_BLOCK, MAX_ENCODED_BLOCK, decode_block};
 pub use encode::{EncodeFormat, EncodeOptions, EncodeProgress, EncodeReport, Encoder, compress, compress_to_writer, compress_to_writer_with_progress};
 pub use error::{DecodeError, Error, Result};

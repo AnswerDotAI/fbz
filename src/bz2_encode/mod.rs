@@ -129,10 +129,9 @@ impl<W: Write> Encoder<W> {
         while self.pipeline.has_pending() { self.commit_next()?; }
         self.bits.write_magic(END_MAGIC);
         self.bits.write_u32(self.combined_crc);
-        let trailing = mem::take(&mut self.bits).finish();
-        self.output.as_mut().unwrap().write_all(&trailing)?;
+        self.bits.align_zero();
+        self.drain_bits()?;
         self.output.as_mut().unwrap().flush()?;
-        self.output_len += trailing.len() as u64;
         let report = EncodeReport { input_len: self.input_len, output_len: self.output_len, blocks: self.blocks };
         Ok((self.output.take().unwrap(), report))
     }

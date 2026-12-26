@@ -3,7 +3,7 @@
 use std::{ffi::{c_char, c_uint}, fs, path::{Path, PathBuf}, ptr};
 
 use crabz2::{Level, compress};
-use fbz::{DecodeOptions, decompress};
+use fbz::{DecodeFormat, DecodeOptions, decompress};
 use libbz2_rs_sys::{BZ_OK, BZ_STREAM_END, BZ2_bzDecompress, BZ2_bzDecompressEnd, BZ2_bzDecompressInit, bz_stream};
 
 const CHUNK: usize = 64 * 1024;
@@ -82,7 +82,10 @@ fn corrupt_upstream_corpus_is_rejected() {
     for path in files {
         let encoded = fs::read(&path).unwrap();
         assert!(oracle_decompress(&encoded).is_err(), "oracle accepted {}", path.display());
-        assert!(decompress(&encoded, DecodeOptions::default()).is_err(), "fbz accepted {}", path.display());
+        for threads in [1, 2] {
+            let options = DecodeOptions { format: DecodeFormat::Bzip2, threads, ..DecodeOptions::default() };
+            assert!(decompress(&encoded, options).is_err(), "fbz accepted {} with {threads} threads", path.display());
+        }
     }
 }
 

@@ -51,16 +51,14 @@ fn modified_time(file: &zip::read::ZipFile<'_, impl io::Read>) -> Option<SystemT
 }
 
 fn central_entry_count(data: &[u8], start: u64) -> Result<usize> {
-    let mut position = usize::try_from(start).map_err(|_| invalid("central directory offset exceeds this platform"))?;
+    let start = usize::try_from(start).map_err(|_| invalid("central directory offset exceeds this platform"))?;
+    let mut rest = data.get(start..).unwrap_or_default();
     let mut count = 0;
-    while data.get(position..).is_some_and(|remaining| remaining.starts_with(b"PK\x01\x02")) {
-        let header = data.get(position..).and_then(|remaining| remaining.get(..46)).ok_or_else(|| invalid("truncated central directory entry"))?;
-        let name_len = u16::from_le_bytes(header[28..30].try_into().unwrap()) as usize;
-        let extra_len = u16::from_le_bytes(header[30..32].try_into().unwrap()) as usize;
-        let comment_len = u16::from_le_bytes(header[32..34].try_into().unwrap()) as usize;
-        position = position.checked_add(46).and_then(|value| value.checked_add(name_len)).and_then(|value| value.checked_add(extra_len))
-            .and_then(|value| value.checked_add(comment_len)).filter(|&value| value <= data.len())
-            .ok_or_else(|| invalid("central directory entry exceeds the archive"))?;
+    while rest.starts_with(b"PK\x01\x02") {
+        let header = rest.get(..46).ok_or_else(|| invalid("truncated central directory entry"))?;
+        let le_u16 = |offset| u16::from_le_bytes(header[offset..offset + 2].try_into().unwrap()) as usize;
+        let skip = 46 + le_u16(28) + le_u16(30) + le_u16(32);
+        rest = rest.get(skip..).ok_or_else(|| invalid("central directory entry exceeds the archive"))?;
         count += 1;
     }
     Ok(count)

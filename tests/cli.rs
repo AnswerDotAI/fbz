@@ -296,6 +296,10 @@ fn tar_gzip_compression_streams_multiple_inputs() {
     assert!(unpacked.status.success(), "{}", String::from_utf8_lossy(&unpacked.stderr));
     assert_eq!(fs::read(destination.join("first.txt")).unwrap(), b"first contents");
     assert_eq!(fs::read(destination.join("tree/second.txt")).unwrap(), b"second contents");
+
+    let trailing = binary().current_dir(directory.path()).args(["c", "--format", "tar-gzip", "tree/"]).output().unwrap();
+    assert!(trailing.status.success(), "{}", String::from_utf8_lossy(&trailing.stderr));
+    assert!(directory.path().join("tree.tar.gz").exists() && !tree.join(".tar.gz").exists());
 }
 
 #[test]

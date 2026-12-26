@@ -6,7 +6,7 @@ use std::{io, io::Write, sync::OnceLock};
 
 use crate::{
     DecodeOptions, DecodeProgress, EncodeOptions, Error, OutputSink, Result, WriterSink, cursor::Cursor,
-    deflate::{DISTANCE_BASE, DISTANCE_EXTRA, LENGTH_BASE, LENGTH_EXTRA}, deflate_encode, history::extend_match,
+    deflate::{CODE_LENGTH_ORDER, DISTANCE_BASE, DISTANCE_EXTRA, LENGTH_BASE, LENGTH_EXTRA}, deflate_encode, history::extend_match,
     pipeline::{Job, PipelineLimits, StagedResults, run_staged_ordered}
 };
 
@@ -128,10 +128,6 @@ pub fn decompress_to_writer(data: &[u8], output: &mut impl Write) -> Result<Repo
 
 pub fn decompress_to_writer_with_options(data: &[u8], output: &mut impl Write, options: DecodeOptions) -> Result<Report> {
     decompress_to_writer_with_options_and_progress(data, output, options, |_| {})
-}
-
-pub fn decompress_to_writer_with_progress(data: &[u8], output: &mut impl Write, progress: impl FnMut(DecodeProgress)) -> Result<Report> {
-    decompress_to_writer_with_options_and_progress(data, output, DecodeOptions::default(), progress)
 }
 
 pub fn decompress_to_writer_with_options_and_progress(
@@ -411,12 +407,17 @@ fn resolve_segment(segment: Segment, predecessor: &[u8]) -> Result<ResolvedSegme
 }
 
 struct SegmentCommitter<'a, W: ?Sized, P: ?Sized> {
-    member: u32, decoded_base: u64, decoded: u64, output: &'a mut W, crc: Hasher, blocks: &'a mut Vec<Block>, progress: &'a mut P
+    member: u32, decoded_base: u64, decoded: u64, output: &'a mut W, crc: Hasher, blocks: Vec<Block>, progress: &'a mut P
 }
 
 impl<'a, W: OutputSink + ?Sized, P: FnMut(DecodeProgress) + ?Sized> SegmentCommitter<'a, W, P> {
-    fn new(member: u32, decoded_base: u64, output: &'a mut W, blocks: &'a mut Vec<Block>, progress: &'a mut P) -> Self {
-        Self { member, decoded_base, decoded: 0, output, crc: Hasher::new(), blocks, progress }
+    fn new(member: u32, decoded_base: u64, output: &'a mut W, progress: &'a mut P) -> Self {
+        Self { member, decoded_base, decoded: 0, output, crc: Hasher::new(), blocks: Vec::new(), progress }
+    }
+
+    fn into_report(self, source_len: u64, compressed_end_bit: u64, speculative_chunks: u64, fallback_chunks: u64) -> DeflateReport {
+        DeflateReport { source_len, compressed_end_bit, decoded_len: self.decoded, crc: self.crc.finalize(), blocks: self.blocks, speculative_chunks,
+            fallback_chunks }
     }
 
     fn commit(&mut self, segment: ResolvedSegment) -> Result<()> {
@@ -439,7 +440,7 @@ impl<'a, W: OutputSink + ?Sized, P: FnMut(DecodeProgress) + ?Sized> SegmentCommi
         let mut bits = Bits::at(data, start_bit)?;
         let mut emitter = Emitter::with_history(self.output, self.decoded_base, self.decoded, predecessor);
         let final_block = loop {
-            let final_block = decode_block(&mut bits, &mut emitter, self.member, self.blocks, &mut |progress| (self.progress)(progress))?;
+            let final_block = decode_block(&mut bits, &mut emitter, self.member, &mut self.blocks, &mut |progress| (self.progress)(progress))?;
             if final_block { bits.align_byte(); break true; }
             if bits.position_bits() >= stop_bit && self.blocks.last().is_some_and(|block| block.kind == BlockKind::DynamicHuffman) { break false; }
         };
@@ -454,27 +455,20 @@ impl<'a, W: OutputSink + ?Sized, P: FnMut(DecodeProgress) + ?Sized> SegmentCommi
 struct DeflateStream { start_byte: usize, end_byte: usize, member: u32, decoded_base: u64 }
 
 fn decompress_deflate_stream(
-    data: &[u8], stream: DeflateStream, output: &mut impl OutputSink, mut options: DecodeOptions, progress: &mut impl FnMut(DecodeProgress)
+    data: &[u8], stream: DeflateStream, output: &mut impl OutputSink, options: DecodeOptions, progress: &mut impl FnMut(DecodeProgress)
 ) -> Result<DeflateReport> {
     let DeflateStream { start_byte, end_byte, member, decoded_base } = stream;
     let data = data.get(..end_byte).ok_or_else(|| invalid("DEFLATE end exceeds input"))?;
     if start_byte > end_byte { return Err(invalid("DEFLATE start exceeds end")); }
-    let threads = if end_byte - start_byte < MIN_PARALLEL_INPUT || options.memory_limit < PARALLEL_JOB_MEMORY { 1 } else { options.resolved_threads() };
-    options.threads = threads;
+    let source_len = (end_byte - start_byte) as u64;
+    let threads = if end_byte - start_byte < MIN_PARALLEL_INPUT { 1 } else { options.resolved_threads() };
     if threads == 1 { return decompress_deflate_serial_stream(data, start_byte, output, member, decoded_base, progress); }
-    let mut blocks = Vec::new();
-    let mut committer = SegmentCommitter::new(member, decoded_base, output, &mut blocks, progress);
+    let mut committer = SegmentCommitter::new(member, decoded_base, output, progress);
     let first_stop = start_byte.saturating_add(PARALLEL_GRID).min(end_byte) * 8;
     let (next_start, final_block, predecessor) = committer.decode_streaming(data, start_byte * 8, first_stop, &[])?;
-    if final_block {
-        let SegmentCommitter { decoded, crc, .. } = committer;
-        return Ok(DeflateReport { source_len: (end_byte - start_byte) as u64, compressed_end_bit: next_start as u64, decoded_len: decoded, crc: crc.finalize(),
-            blocks, speculative_chunks: 0, fallback_chunks: 0 });
-    }
+    if final_block { return Ok(committer.into_report(source_len, next_start as u64, 0, 0)); }
     if next_start >= end_byte * 8 { return Err(invalid_bit(next_start, "unexpected end of DEFLATE data")); }
-    let (compressed_end_bit, decoded_len, crc, speculative_chunks, fallback_chunks) =
-        decompress_deflate_parallel_stream(data, options, committer, next_start, predecessor)?;
-    Ok(DeflateReport { source_len: (end_byte - start_byte) as u64, compressed_end_bit, decoded_len, crc, blocks, speculative_chunks, fallback_chunks })
+    decompress_deflate_parallel_stream(data, source_len, threads, options.memory_limit, committer, next_start, predecessor)
 }
 
 fn decompress_deflate_serial_stream(
@@ -490,28 +484,26 @@ fn decompress_deflate_serial_stream(
 }
 
 fn decompress_deflate_parallel_stream<W: OutputSink + ?Sized, P: FnMut(DecodeProgress) + ?Sized>(
-    data: &[u8], options: DecodeOptions, mut committer: SegmentCommitter<'_, W, P>, mut next_start: usize, mut predecessor: Vec<u8>
-) -> Result<(u64, u64, u32, u64, u64)> {
+    data: &[u8], source_len: u64, threads: usize, memory_limit: usize, mut committer: SegmentCommitter<'_, W, P>, mut next_start: usize,
+    mut predecessor: Vec<u8>) -> Result<DeflateReport> {
     let end_byte = data.len();
-    let threads = options.threads;
     let horizon = threads.saturating_add(2);
-    let parallel_budget = options.memory_limit.min(PARALLEL_JOB_MEMORY.saturating_mul(horizon));
+    let parallel_budget = memory_limit.min(PARALLEL_JOB_MEMORY.saturating_mul(horizon));
     let mut jobs = Vec::new();
-    let mut key = 1;
     let mut grid = next_start / 8;
     while grid < end_byte {
-        let search_start = if key == 1 { next_start } else { grid * 8 };
+        let key = jobs.len();
+        let search_start = if key == 0 { next_start } else { grid * 8 };
         jobs.push(Job { key, reservation: PARALLEL_JOB_MEMORY, payload: GzipJob { search_start,
                 search_end: grid.saturating_add(2 * PARALLEL_GRID).min(end_byte) * 8, stop_bit: grid.saturating_add(PARALLEL_GRID).min(end_byte) * 8,
                 output_limit: PARALLEL_OUTPUT_LIMIT } });
-        key += 1;
         grid = grid.saturating_add(PARALLEL_GRID);
     }
 
     run_staged_ordered(
         threads, &jobs, PipelineLimits { memory: parallel_budget, active: horizon.saturating_mul(2) }, |job| run_gzip_job(data, job),
         |result| result.as_ref().map_or(0, Segment::retained_bytes), |task: ResolveTask| resolve_segment(task.segment, &task.predecessor), |results| {
-            let (mut key, mut resolve_sequence, mut next_resolve) = (1, 0, 0);
+            let (mut key, mut resolve_sequence, mut next_resolve) = (0, 0, 0);
             let (mut speculative_chunks, mut fallback_chunks) = (0_u64, 0_u64);
             let mut final_block = false;
             let mut drain_to = |target: usize, results: &mut StagedResults<'_, _, _, _>, committer: &mut SegmentCommitter<'_, W, P>| -> Result<()> {
@@ -523,10 +515,10 @@ fn decompress_deflate_parallel_stream<W: OutputSink + ?Sized, P: FnMut(DecodePro
             };
 
             while !final_block {
-                while key <= jobs.len() && jobs[key - 1].payload.stop_bit <= next_start { key += 1; }
-                if key > jobs.len() { return Err(invalid_bit(next_start, "unexpected end of DEFLATE data")); }
+                while key < jobs.len() && jobs[key].payload.stop_bit <= next_start { key += 1; }
+                if key >= jobs.len() { return Err(invalid_bit(next_start, "unexpected end of DEFLATE data")); }
                 results.discard_before(key);
-                let estimated_stop = jobs[key - 1].payload.stop_bit;
+                let estimated_stop = jobs[key].payload.stop_bit;
                 let (lease, speculative) = results.take_primary(key)?;
                 let accepted = matches!(&speculative, Ok(candidate) if candidate.start_bit == next_start);
                 if !accepted {
@@ -551,8 +543,7 @@ fn decompress_deflate_parallel_stream<W: OutputSink + ?Sized, P: FnMut(DecodePro
             }
 
             drain_to(resolve_sequence, results, &mut committer)?;
-            let SegmentCommitter { decoded, crc, .. } = committer;
-            Ok((next_start as u64, decoded, crc.finalize(), speculative_chunks, fallback_chunks))
+            Ok(committer.into_report(source_len, next_start as u64, speculative_chunks, fallback_chunks))
         })
 }
 
@@ -648,12 +639,11 @@ fn decode_huffman_block(bits: &mut Bits<'_>, emitter: &mut impl DeflateOutput, l
 }
 
 fn dynamic_tables(bits: &mut Bits<'_>) -> Result<(Huffman, Huffman)> {
-    const ORDER: [usize; 19] = [16, 17, 18, 0, 8, 7, 9, 6, 10, 5, 11, 4, 12, 3, 13, 2, 14, 1, 15];
     let literal_count = bits.read(5)? as usize + 257;
     let distance_count = bits.read(5)? as usize + 1;
     let code_count = bits.read(4)? as usize + 4;
     let mut code_lengths = [0_u8; 19];
-    for &symbol in &ORDER[..code_count] { code_lengths[symbol] = bits.read(3)? as u8; }
+    for &symbol in &CODE_LENGTH_ORDER[..code_count] { code_lengths[symbol] = bits.read(3)? as u8; }
     let code_table = Huffman::new(&code_lengths)?;
     let total = literal_count + distance_count;
     let mut lengths = Vec::with_capacity(total);

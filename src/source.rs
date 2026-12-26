@@ -1,14 +1,14 @@
 use std::{fs, io, path::Path, sync::Arc};
 
-#[cfg(feature = "mmap")] use memmap2::{Mmap, MmapOptions};
+#[cfg(feature = "mmap")] use memmap2::MmapOptions;
 
 #[derive(Clone)]
-pub struct Source(Arc<SourceInner>);
-
-enum SourceInner { Bytes(Vec<u8>), #[cfg(feature = "mmap")] Mmap(Mmap) }
+pub struct Source(Arc<dyn AsRef<[u8]> + Send + Sync>);
 
 impl Source {
-    pub fn from_bytes(data: Vec<u8>) -> Self { Self(Arc::new(SourceInner::Bytes(data))) }
+    pub fn from_bytes(data: Vec<u8>) -> Self { Self::from_shared(data) }
+
+    pub fn from_shared(data: impl AsRef<[u8]> + Send + Sync + 'static) -> Self { Self(Arc::new(data)) }
 
     pub fn open(path: impl AsRef<Path>) -> io::Result<Self> {
         #[cfg(feature = "mmap")]
@@ -18,13 +18,13 @@ impl Source {
             // SAFETY: the read-only mapping owns no borrowed file state and `Mmap`
             // keeps the mapping alive until the last cloned `Source` is dropped.
             let mmap = unsafe { MmapOptions::new().map(&file)? };
-            Ok(Self(Arc::new(SourceInner::Mmap(mmap))))
+            Ok(Self::from_shared(mmap))
         }
         #[cfg(not(feature = "mmap"))]
         { Ok(Self::from_bytes(fs::read(path)?)) }
     }
 
-    pub fn as_slice(&self) -> &[u8] { match self.0.as_ref() { SourceInner::Bytes(data) => data, #[cfg(feature = "mmap")] SourceInner::Mmap(data) => data } }
+    pub fn as_slice(&self) -> &[u8] { (*self.0).as_ref() }
 
     pub fn len(&self) -> usize { self.as_slice().len() }
 
