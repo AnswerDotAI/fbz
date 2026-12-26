@@ -194,10 +194,12 @@ fn decode_frame<S: OutputSink, P: FnMut(DecodeProgress)>(
     let linked = frame.mode == BlockMode::Linked;
     let threads = if linked { 1 } else { worker_threads(options).min(options.memory_limit / frame.max_block_size) };
     let mut history = Vec::new();
+    let mut blocks = Vec::new();
     let mut end = None;
     while end.is_none() {
         check_output(committer.output)?;
-        let (mut blocks, mut work) = (Vec::new(), 0);
+        blocks.clear();
+        let mut work = 0;
         while end.is_none() && blocks.len() < MAX_BATCH_BLOCKS && (blocks.len() < threads || threads > 1 && work < MIN_PARALLEL_INPUT) {
             match next_block(input, frame) {
                 Ok(Some(block)) => {
@@ -210,15 +212,16 @@ fn decode_frame<S: OutputSink, P: FnMut(DecodeProgress)>(
                 stop => end = Some(stop.map(drop)),
             }
         }
-        let decode = |block| decode_layout_block(data, block, &history, frame.max_block_size);
-        let decoded: Vec<_> = if blocks.len() < 2 || work < MIN_PARALLEL_INPUT { blocks.iter().map(decode).collect() } else {
-            if pool.is_none() { *pool = Some(thread_pool(threads, "fbz-lz4")?); }
-            pool.as_ref().unwrap().install(|| blocks.par_iter().map(decode).collect())
-        };
-        for (block, bytes) in blocks.iter().zip(decoded) {
-            let bytes = bytes?;
-            if linked { update_history(&mut history, &bytes); }
-            committer.commit(block, bytes)?;
+        if blocks.len() < 2 || work < MIN_PARALLEL_INPUT {
+            for block in &blocks {
+                let bytes = decode_layout_block(data, block, &history, frame.max_block_size)?;
+                if linked { update_history(&mut history, &bytes); }
+                committer.commit(block, bytes)?;
+            }
+        } else {
+            let pool = match pool { Some(pool) => pool, None => pool.insert(thread_pool(threads, "fbz-lz4")?) };
+            let decoded: Vec<_> = pool.install(|| blocks.par_iter().map(|block| decode_layout_block(data, block, &[], frame.max_block_size)).collect());
+            for (block, bytes) in blocks.iter().zip(decoded) { committer.commit(block, bytes?)?; }
         }
     }
     end.unwrap()
@@ -249,10 +252,6 @@ pub fn decompress_to_writer(data: &[u8], output: &mut impl Write) -> Result<Repo
 
 pub fn decompress_to_writer_with_options(data: &[u8], output: &mut impl Write, options: DecodeOptions) -> Result<Report> {
     decompress_to_writer_with_options_and_progress(data, output, options, |_| {})
-}
-
-pub fn decompress_to_writer_with_progress(data: &[u8], output: &mut impl Write, progress: impl FnMut(DecodeProgress)) -> Result<Report> {
-    decompress_to_writer_with_options_and_progress(data, output, DecodeOptions::default(), progress)
 }
 
 pub fn decompress_to_writer_with_options_and_progress(

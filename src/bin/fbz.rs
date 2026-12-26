@@ -12,8 +12,8 @@ use std::{fs, io::{self, IsTerminal, Read, Write}, path::{Path, PathBuf}, proces
 
 use clap::{Args, CommandFactory, Parser, Subcommand, ValueEnum};
 use fbz::{
-    DecodeOptions, DecodeProgress, EncodeOptions, EncodeProgress, Error, Format, Index, OutputSink, Source, WriterSink, decode_stream_to_sink_with_progress,
-    decode_to_writer_with_progress, gzip, lz4,
+    DecodeOptions, DecodeProgress, EncodeOptions, EncodeProgress, Error, Format, Index, OutputSink, Source, StreamIndex, WriterSink,
+    decode_layout_with_progress, decode_stream_to_sink_with_progress, decode_to_writer_with_progress, gzip, lz4,
 };
 use serde::Serialize;
 use serde_json::{Value, json};
@@ -212,10 +212,16 @@ fn compression_format(cli: &CompressArgs) -> Result<CompressionFormat> {
     }
 }
 
-/// `input`, moved to `directory` if there is one.
+/// `input`, moved to `directory` if there is one, with trailing path separators normalized.
 fn placed(input: &str, directory: Option<&Path>) -> PathBuf {
-    let input = Path::new(input);
+    let input = Path::new(input).components().as_path();
     directory.map_or_else(|| input.into(), |directory| directory.join(input.file_name().unwrap_or(input.as_os_str())))
+}
+
+fn append_suffix(path: PathBuf, suffix: &str) -> PathBuf {
+    let mut os = path.into_os_string();
+    os.push(suffix);
+    os.into()
 }
 
 fn compressed_output(input: &str, format: CompressionFormat, directory: Option<&Path>) -> PathBuf {
@@ -223,20 +229,18 @@ fn compressed_output(input: &str, format: CompressionFormat, directory: Option<&
         CompressionFormat::Bzip2 => ".bz2", CompressionFormat::Gzip => ".gz", CompressionFormat::Lz4 => ".lz4", CompressionFormat::TarBzip2 => ".tar.bz2",
         CompressionFormat::TarGzip => ".tar.gz", CompressionFormat::TarLz4 => ".tar.lz4", CompressionFormat::Zip => ".zip"
     };
-    format!("{}{suffix}", placed(input, directory).display()).into()
+    append_suffix(placed(input, directory), suffix)
 }
 
 fn run_compress(cli: &CompressArgs, common: &Common) -> Result<()> {
     validate_inputs(&cli.inputs, true)?;
     let format = compression_format(cli)?;
     let codec = match format {
-        CompressionFormat::Bzip2 => EncodeFormat::Bzip2,
-        CompressionFormat::Gzip => EncodeFormat::Gzip,
-        CompressionFormat::Lz4 => EncodeFormat::Lz4,
-        _ => {
-            if cli.remove_input { return Err(invalid("--rm is not supported when creating archives")); }
-            return compress_archive(cli, format, common);
-        }
+        CompressionFormat::Bzip2 => EncodeFormat::Bzip2, CompressionFormat::Gzip => EncodeFormat::Gzip, CompressionFormat::Lz4 => EncodeFormat::Lz4,
+        CompressionFormat::TarBzip2 => return compress_archive(cli, format, Some(EncodeFormat::Bzip2), common),
+        CompressionFormat::TarGzip => return compress_archive(cli, format, Some(EncodeFormat::Gzip), common),
+        CompressionFormat::TarLz4 => return compress_archive(cli, format, Some(EncodeFormat::Lz4), common),
+        CompressionFormat::Zip => return compress_archive(cli, format, None, common)
     };
     if cli.filters.is_set() { return Err(invalid("archive selection options require tar or ZIP compression")); }
     if cli.write.output.is_some() && cli.inputs.len() != 1 { return Err(invalid("--output requires exactly one input")); }
@@ -250,15 +254,16 @@ fn archive_output(cli: &CompressArgs, format: CompressionFormat) -> Result<PathB
     }).ok_or_else(|| invalid("archive compression requires --output for multiple inputs or '.'"))
 }
 
-fn compress_archive(cli: &CompressArgs, format: CompressionFormat, common: &Common) -> Result<()> {
+fn compress_archive(cli: &CompressArgs, format: CompressionFormat, tar_codec: Option<EncodeFormat>, common: &Common) -> Result<()> {
+    if cli.remove_input { return Err(invalid("--rm is not supported when creating archives")); }
     let output = archive_output(cli, format)?;
-    let inputs = archive_create::select(&cli.inputs, &cli.filters, &output, common.quiet)?;
+    let policy = archive_create::SkipPolicy { skip: cli.filters.skip_unreadable, quiet: common.quiet };
+    let inputs = archive_create::select(&cli.inputs, &cli.filters, &output, policy)?;
     if cli.filters.dry_run { return archive_create::preview(&inputs, &output, common.quiet); }
     if let Some(directory) = &cli.output_dir { fs::create_dir_all(directory)?; }
     let options = common.encode_options(cli.level);
-    write_output(&output, None, &cli.write, common.quiet, |writer| match format {
-        CompressionFormat::Zip => fbz::zip::create_to_writer(&inputs, writer, options).map(drop),
-        _ => tar_create::pack(format, &inputs, writer, options, cli.filters.skip_unreadable, common.quiet),
+    write_output(&output, None, &cli.write, common.quiet, |writer| match tar_codec {
+        None => fbz::zip::create_to_writer(&inputs, writer, options).map(drop), Some(codec) => tar_create::pack(codec, &inputs, writer, options, policy)
     }).map(drop)
 }
 
@@ -320,31 +325,11 @@ fn run_index(cli: &IndexArgs, options: DecodeOptions, quiet: bool) -> Result<()>
 
 fn run_list(cli: &ListArgs, options: DecodeOptions, quiet: bool) -> Result<()> {
     validate_inputs(&cli.inputs, false)?;
+    let multiple = cli.inputs.len() > 1;
     let mut values = Vec::new();
     for input in &cli.inputs {
-        let mut src = DecodeInput::open(input, options, cli.max_output, quiet)?;
-        let label = (cli.inputs.len() > 1).then_some(input);
-        let data = src.source.as_slice();
-        let mut sink = LimitedOutput::new(io::sink(), cli.max_output);
-        let progress = |p| src.display.update(p);
-        match src.format {
-            Format::Bzip2 => {
-                let index = src.index()?;
-                if cli.json { values.push(listing(input, "bzip2", &index)); } else { print_index(label, &index); }
-            }
-            Format::Gzip => {
-                let report = gzip::decompress_to_writer_with_options_and_progress(data, &mut sink, options, progress)?;
-                if cli.json { values.push(listing(input, "gzip", &report)); } else { print_gzip_report(label, &report); }
-            }
-            Format::Lz4 => {
-                let report = lz4::decompress_to_writer_with_options_and_progress(data, &mut sink, options, progress)?;
-                if cli.json { values.push(listing(input, "lz4", &report)); } else { print_lz4_report(label, &report); }
-            }
-            Format::Zip => {
-                let report = zip_extract::validate(data, options, cli.max_output, progress)?;
-                if cli.json { values.push(listing(input, "zip", &report)); } else { print_zip_report(label, &report); }
-            }
-        }
+        let label = multiple.then_some(input);
+        if let Some(value) = DecodeInput::open(input, options, cli.max_output, quiet)?.list(input, label, cli.json)? { values.push(value); }
     }
     if cli.json {
         let value = if values.len() == 1 { values.pop().unwrap() } else { Value::Array(values) };
@@ -352,6 +337,10 @@ fn run_list(cli: &ListArgs, options: DecodeOptions, quiet: bool) -> Result<()> {
         println!();
     }
     Ok(())
+}
+
+fn emit_listing<T: Serialize>(input: &str, label: Option<&String>, json: bool, format: &str, report: &T, print: fn(Option<&String>, &T)) -> Option<Value> {
+    if json { Some(listing(input, format, report)) } else { print(label, report); None }
 }
 
 struct DecodeInput { source: Source, format: Format, options: DecodeOptions, max_output: Option<usize>, display: ProgressDisplay }
@@ -389,6 +378,25 @@ impl DecodeInput {
         if self.format != Format::Bzip2 { return Err(invalid("index is currently supported only for bzip2 inputs")); }
         let mut sink = LimitedOutput::new(io::sink(), self.max_output);
         decode_to_writer_with_progress(self.source.as_slice(), &mut sink, self.options, |p| self.display.update(p))
+    }
+
+    fn list(&mut self, input: &str, label: Option<&String>, json: bool) -> Result<Option<Value>> {
+        if self.format == Format::Bzip2 && json { return Ok(Some(listing(input, "bzip2", &self.index()?))); }
+        let data = self.source.as_slice();
+        let mut sink = LimitedOutput::new(io::sink(), self.max_output);
+        let progress = |p| self.display.update(p);
+        Ok(match self.format {
+            Format::Bzip2 => {
+                let (decoded, streams, blocks) = decode_layout_with_progress(data, &mut sink, self.options, progress)?;
+                print_bzip2_report(label, data.len() as u64, decoded, &streams, blocks.len());
+                None
+            }
+            Format::Gzip => emit_listing(
+                input, label, json, "gzip", &gzip::decompress_to_writer_with_options_and_progress(data, &mut sink, self.options, progress)?, print_gzip_report),
+            Format::Lz4 => emit_listing(
+                input, label, json, "lz4", &lz4::decompress_to_writer_with_options_and_progress(data, &mut sink, self.options, progress)?, print_lz4_report),
+            Format::Zip => emit_listing(input, label, json, "zip", &zip_extract::validate(data, self.options, self.max_output, progress)?, print_zip_report),
+        })
     }
 }
 
@@ -527,7 +535,7 @@ fn is_archive(input: &str) -> bool { is_tar_archive(input) || is_zip_archive(inp
 fn default_output(input: &Path) -> PathBuf {
     match input.extension().unwrap_or_default().to_string_lossy().to_ascii_lowercase().as_str() {
         "tbz" | "tbz2" | "tgz" => input.with_extension("tar"), _ if Format::from_path(input).is_some() => input.with_extension(""),
-        _ => PathBuf::from(format!("{}.out", input.display()))
+        _ => append_suffix(input.to_path_buf(), ".out")
     }
 }
 
@@ -538,11 +546,11 @@ fn print_header(input: Option<&String>, format: Option<&str>, source_len: u64, d
     println!("compressed_bytes\t{source_len}\ndecoded_bytes\t{decoded_len}");
 }
 
-fn print_index(input: Option<&String>, index: &Index) {
-    print_header(input, None, index.source_len, index.decoded_len);
-    println!("streams\t{}", index.streams.len());
-    println!("blocks\t{}", index.blocks.len());
-    for (number, stream) in index.streams.iter().enumerate() {
+fn print_bzip2_report(input: Option<&String>, source_len: u64, decoded_len: u64, streams: &[StreamIndex], blocks: usize) {
+    print_header(input, None, source_len, decoded_len);
+    println!("streams\t{}", streams.len());
+    println!("blocks\t{blocks}");
+    for (number, stream) in streams.iter().enumerate() {
         println!(
             "stream\t{number}\theader={}\tlevel={}\tblocks={}\tdecoded={}",
             stream.compressed_header_byte, stream.block_size_100k, stream.block_count, stream.decoded_len

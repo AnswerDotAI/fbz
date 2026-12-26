@@ -56,6 +56,7 @@ def test_seekable_file_and_persisted_index(tmp_path):
         assert target[:17] == plain[-17:]
         assert handle.index_bytes() == encoded
     assert handle.closed
+    with fbz.open_indexed(compressed, index=encoded) as handle: assert handle.read() == plain
 
 def test_index_is_bound_to_source():
     first = bz2.compress(b"first")

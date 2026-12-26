@@ -65,7 +65,7 @@ impl Format {
 pub fn decode_stream_to_sink_with_progress(
     format: Format, data: &[u8], output: &mut impl OutputSink, options: DecodeOptions, progress: impl FnMut(DecodeProgress)) -> Result<()> {
     match format {
-        Format::Bzip2 => crate::decompress_to_sink_with_progress(data, output, options, progress),
+        Format::Bzip2 => crate::decode::decompress_to_sink_with_progress(data, output, options, progress),
         Format::Gzip => gzip::decompress_to_sink_with_options_and_progress(data, output, options, progress).map(|_| ()),
         Format::Lz4 => lz4::decompress_to_sink_with_options_and_progress(data, output, options, progress).map(|_| ()),
         Format::Zip => Err(Error::UnsupportedFormat("ZIP archives do not have one decoded byte stream".into())),

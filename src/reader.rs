@@ -59,7 +59,7 @@ impl Reader {
         self.result.take();
         let joined = self.join_worker();
         match result {
-            Err(error) => Err(self.fail(read_error(error))),
+            Err(error) => Err(self.fail(error.into_io())),
             Ok(()) => match joined { Ok(()) => { self.state = State::Eof; Ok(()) } Err(error) => Err(self.fail(error)) },
         }
     }
@@ -92,12 +92,5 @@ impl Drop for Reader {
         self.pipe.take();
         self.result.take();
         let _ = self.join_worker();
-    }
-}
-
-fn read_error(error: Error) -> io::Error {
-    match error {
-        Error::Io(error) => error, Error::InvalidConfiguration(message) => io::Error::new(ErrorKind::InvalidInput, message),
-        error => io::Error::new(ErrorKind::InvalidData, error)
     }
 }

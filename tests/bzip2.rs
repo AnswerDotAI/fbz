@@ -1,12 +1,12 @@
-#[cfg(feature = "index")] use std::io::{Seek, SeekFrom};
+#[cfg(feature = "index")] use std::io::{ErrorKind, Seek, SeekFrom};
 use std::{io::Read, thread};
 
 use crabz2::{Level, compress};
 use fbz::{
-    BLOCK_MAGIC, DecodeOptions, DecodeProgress, Error, MAX_DECODED_BLOCK, OutputSink, bz2_crc32, combine_stream_crc, decode_block, decompress_bzip2,
-    decompress_bzip2_to_writer_with_progress, output_pipe, scan,
+    BLOCK_MAGIC, DecodeError, DecodeFormat, DecodeOptions, DecodeProgress, Error, MAX_DECODED_BLOCK, OutputSink, bz2_crc32, combine_stream_crc, decode_block,
+    decompress, decompress_to_writer_with_progress, output_pipe, scan,
 };
-#[cfg(feature = "index")] use fbz::{Index, IndexedReader, build_index, decode_to_writer};
+#[cfg(feature = "index")] use fbz::{Index, IndexedReader, Source, build_index, decode_to_writer};
 
 fn patterned(size: usize) -> Vec<u8> { (0..size).map(|index| ((index * 37 + index / 251) & 255) as u8).collect() }
 
@@ -61,14 +61,14 @@ fn decodes_multiblock_progress_concatenated_bounded_and_rejects_crc_corruption()
     let plain = patterned(350_000);
     let compressed = compress(&plain, Level::FASTEST);
     for threads in [1, 2, 4, 0] {
-        let options = DecodeOptions { threads, ..DecodeOptions::default() };
-        assert_eq!(decompress_bzip2(&compressed, options).unwrap(), plain);
+        let options = DecodeOptions { format: DecodeFormat::Bzip2, threads, ..DecodeOptions::default() };
+        assert_eq!(decompress(&compressed, options).unwrap(), plain);
     }
     for threads in [1, 4] {
-        let options = DecodeOptions { threads, ..DecodeOptions::default() };
+        let options = DecodeOptions { format: DecodeFormat::Bzip2, threads, ..DecodeOptions::default() };
         let mut output = Vec::new();
         let mut reports = Vec::new();
-        decompress_bzip2_to_writer_with_progress(&compressed, &mut output, options, |progress| reports.push(progress)).unwrap();
+        decompress_to_writer_with_progress(&compressed, &mut output, options, |progress| reports.push(progress)).unwrap();
         assert_eq!(output, plain);
         assert!(reports.windows(2).all(|pair| pair[0].compressed_bytes <= pair[1].compressed_bytes && pair[0].decoded_bytes <= pair[1].decoded_bytes));
         assert_eq!(reports.last(), Some(&DecodeProgress { compressed_bytes: compressed.len() as u64, decoded_bytes: plain.len() as u64 }));
@@ -90,7 +90,7 @@ fn decodes_multiblock_progress_concatenated_bounded_and_rejects_crc_corruption()
         assert!(index.blocks.len() >= 3);
     }
     #[cfg(not(feature = "index"))]
-    assert_eq!(decompress_bzip2(&concat, DecodeOptions::default()).unwrap(), expected);
+    assert_eq!(decompress(&concat, DecodeOptions { format: DecodeFormat::Bzip2, ..DecodeOptions::default() }).unwrap(), expected);
 
     let mut short_streams = Vec::new();
     let mut short_expected = Vec::new();
@@ -99,13 +99,20 @@ fn decodes_multiblock_progress_concatenated_bounded_and_rejects_crc_corruption()
         short_streams.extend_from_slice(&compress(&piece, Level::BEST));
         short_expected.extend_from_slice(&piece);
     }
-    let bounded = DecodeOptions { threads: 4, memory_limit: MAX_DECODED_BLOCK * 2, ..DecodeOptions::default() };
-    assert_eq!(decompress_bzip2(&short_streams, bounded).unwrap(), short_expected);
+    let bounded = DecodeOptions { format: DecodeFormat::Bzip2, threads: 4, memory_limit: MAX_DECODED_BLOCK * 2 };
+    assert_eq!(decompress(&short_streams, bounded).unwrap(), short_expected);
 
     let mut corrupt = compress(b"integrity matters", Level::BEST);
     let last = corrupt.len() - 2;
     corrupt[last] ^= 1;
-    assert!(matches!(decompress_bzip2(&corrupt, DecodeOptions::default()), Err(Error::Decode { .. })));
+    assert!(matches!(decompress(&corrupt, DecodeOptions { format: DecodeFormat::Bzip2, ..DecodeOptions::default() }), Err(Error::Decode { .. })));
+    let overrun = include_bytes!("corpus/lbzip2/overrun2.bz2.bad");
+    for threads in [1, 2] {
+        let options = DecodeOptions { format: DecodeFormat::Bzip2, threads, ..DecodeOptions::default() };
+        assert!(matches!(decompress(b"", options), Err(Error::Decode { bit_offset: 0, source: DecodeError::Truncated })));
+        assert!(matches!(decompress(b"not bzip2", options), Err(Error::Decode { bit_offset: 0, source: DecodeError::InvalidMagic })));
+        assert!(matches!(decompress(overrun, options), Err(Error::Decode { source: DecodeError::BlockOverflow, .. })));
+    }
 }
 
 #[cfg(feature = "index")]
@@ -133,10 +140,18 @@ fn index_roundtrip_tamper_and_indexed_reader_seeking() {
     assert_eq!(reader.seek(SeekFrom::End(-10)).unwrap(), plain.len() as u64 - 10);
 
     let encoded_index = reader.index().to_bytes();
-    let mut loaded = IndexedReader::from_bytes_with_index(compressed, &encoded_index, 1024 * 1024).unwrap();
+    let mut loaded = IndexedReader::from_bytes_with_index(compressed.clone(), &encoded_index, 0).unwrap();
     let mut actual = Vec::new();
     loaded.read_to_end(&mut actual).unwrap();
     assert_eq!(actual, plain);
+
+    for corrupt in [true, false] {
+        let mut index = reader.index().clone();
+        if corrupt { index.blocks[0].expected_crc ^= 1; }
+        else { index.blocks[0].decoded_len -= 1; }
+        let mut bad = IndexedReader::from_source(Source::from_bytes(compressed.clone()), Some(index), DecodeOptions::default(), 0).unwrap();
+        assert_eq!(bad.read_to_end(&mut Vec::new()).unwrap_err().kind(), ErrorKind::InvalidData);
+    }
 }
 
 #[test]

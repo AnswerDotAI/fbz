@@ -47,5 +47,10 @@ impl error::Error for Error {
 impl From<io::Error> for Error { fn from(source: io::Error) -> Self { Self::Io(source) } }
 
 impl Error {
-    pub(crate) fn into_io(self) -> io::Error { match self { Self::Io(error) => error, error => io::Error::other(error) } }
+    pub(crate) fn into_io(self) -> io::Error {
+        match self {
+            Self::Io(error) => error, Self::InvalidConfiguration(message) => io::Error::new(io::ErrorKind::InvalidInput, message),
+            error => io::Error::new(io::ErrorKind::InvalidData, error)
+        }
+    }
 }

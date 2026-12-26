@@ -54,22 +54,19 @@ impl BitWriter {
         if trailing != 0 { self.write_bits(trailing as u32, u32::from(bytes[full] >> (8 - trailing))); }
     }
 
+    /// Pad any partial final byte with zero bits.
+    pub fn align_zero(&mut self) {
+        if self.nbits > 0 {
+            self.out.push((self.acc << (8 - self.nbits)) as u8);
+            self.acc = 0;
+            self.nbits = 0;
+        }
+    }
+
     /// Pad a copy of the final byte while retaining the exact meaningful length.
     pub fn finish_bits(mut self) -> (Vec<u8>, usize) {
         let bit_len = self.out.len() * 8 + self.nbits as usize;
-        if self.nbits > 0 { self.out.push((self.acc << (8 - self.nbits)) as u8); }
+        self.align_zero();
         (self.out, bit_len)
     }
-
-    /// Pad the final partial byte with zero bits and take the buffer.
-    pub fn finish(mut self) -> Vec<u8> {
-        if self.nbits > 0 {
-            let pad = 8 - self.nbits;
-            self.write_bits(pad, 0);
-        }
-        debug_assert_eq!(self.nbits, 0);
-        self.out
-    }
 }
-
-impl Default for BitWriter { fn default() -> Self { BitWriter::new() } }

@@ -3,8 +3,8 @@ use std::{io::{self, Read, Write}, mem};
 use crc32fast::Hasher;
 
 use crate::{
-    EncodeOptions, Error, Result, deflate::{DISTANCE_BASE, DISTANCE_EXTRA, LENGTH_BASE, LENGTH_EXTRA}, huffman::{canonical_codes, code_lengths},
-    matchfinder::HashChain, pipeline::StreamingOrdered
+    EncodeOptions, Error, Result, deflate::{CODE_LENGTH_ORDER, DISTANCE_BASE, DISTANCE_EXTRA, LENGTH_BASE, LENGTH_EXTRA},
+    huffman::{canonical_codes, code_lengths}, matchfinder::HashChain, pipeline::StreamingOrdered
 };
 
 const WINDOW_SIZE: usize = 32 * 1024;
@@ -47,32 +47,34 @@ impl BitWriter {
     fn finish_aligned(mut self) -> Vec<u8> { self.align_zero(); self.bytes }
 }
 
-fn reverse_code(code: u16, bits: u8) -> u16 { code.reverse_bits() >> (16 - bits) }
+const fn reverse_code(code: u16, bits: u8) -> u16 { code.reverse_bits() >> (16 - bits) }
 
-fn fixed_code(symbol: usize) -> (u16, u8) {
-    match symbol {
-        0..=143 => (reverse_code(0x30 + symbol as u16, 8), 8), 144..=255 => (reverse_code(0x190 + (symbol - 144) as u16, 9), 9),
-        256..=279 => (reverse_code((symbol - 256) as u16, 7), 7), 280..=287 => (reverse_code(0xc0 + (symbol - 280) as u16, 8), 8), _ => unreachable!()
+const FIXED_LIT: ([u16; 286], [u8; 286]) = {
+    let (mut codes, mut lengths) = ([0; 286], [8; 286]);
+    let mut i = 0;
+    while i < 286 {
+        let (code, len) = match i {
+            0..=143 => (0x30 + i as u16, 8), 144..=255 => (0x190 + (i - 144) as u16, 9), 256..=279 => ((i - 256) as u16, 7), _ => (0xc0 + (i - 280) as u16, 8)
+        };
+        (codes[i], lengths[i]) = (reverse_code(code, len), len);
+        i += 1;
     }
-}
+    (codes, lengths)
+};
 
-fn write_fixed_symbol(output: &mut BitWriter, symbol: usize) {
-    let (code, bits) = fixed_code(symbol);
-    output.write_bits(u32::from(code), bits);
-}
+const FIXED_DIST: ([u16; 30], [u8; 30]) = {
+    let mut codes = [0; 30];
+    let mut i = 0;
+    while i < 30 {
+        codes[i] = reverse_code(i as u16, 5);
+        i += 1;
+    }
+    (codes, [5; 30])
+};
 
 fn symbol_for(value: usize, bases: &[usize], extras: &[u8]) -> (usize, u32, u8) {
     for index in (0..bases.len()).rev() { if value >= bases[index] { return (index, (value - bases[index]) as u32, extras[index]); } }
     unreachable!()
-}
-
-fn write_match(output: &mut BitWriter, length: usize, distance: usize) {
-    let (length_index, length_extra, length_bits) = symbol_for(length, &LENGTH_BASE, &LENGTH_EXTRA);
-    write_fixed_symbol(output, 257 + length_index);
-    output.write_bits(length_extra, length_bits);
-    let (distance_symbol, distance_extra, distance_bits) = symbol_for(distance, &DISTANCE_BASE, &DISTANCE_EXTRA);
-    output.write_bits(u32::from(reverse_code(distance_symbol as u16, 5)), 5);
-    output.write_bits(distance_extra, distance_bits);
 }
 
 #[derive(Clone, Copy)]
@@ -121,30 +123,14 @@ fn tokenize(bytes: &[u8], prefix_len: usize, level: u8) -> Vec<Token> {
     tokens
 }
 
-fn encode_fixed(tokens: &[Token], input_len: usize) -> Vec<u8> {
-    let mut output = BitWriter::new(input_len / 2);
-    output.write_bits(0b010, 3);
-    for token in tokens {
-        match *token {
-            Token::Literal(byte) => write_fixed_symbol(&mut output, byte as usize),
-            Token::Match { length, distance } => write_match(&mut output, length as usize, distance as usize),
-        }
-    }
-    write_fixed_symbol(&mut output, 256);
-    sync_boundary(&mut output);
-    output.finish_aligned()
-}
-
 fn ensure_two(frequencies: &mut [u32]) {
-    let active: Vec<_> = frequencies.iter().enumerate().filter_map(|(symbol, &frequency)| (frequency != 0).then_some(symbol)).collect();
-    if active.len() >= 2 { return; }
-    if active.is_empty() {
+    let mut nonzero = frequencies.iter().enumerate().filter_map(|(symbol, &frequency)| (frequency != 0).then_some(symbol));
+    let Some(first) = nonzero.next() else {
         frequencies[0] = 1;
         frequencies[1] = 1;
         return;
-    }
-    let other = if active.first() == Some(&0) { 1 } else { 0 };
-    frequencies[other] = 1;
+    };
+    if nonzero.next().is_none() { frequencies[usize::from(first == 0)] = 1; }
 }
 
 /// DEFLATE writes each code from its highest bit, into bytes that fill from their lowest.
@@ -167,52 +153,35 @@ fn frequencies(tokens: &[Token]) -> ([u32; 286], [u32; 30]) {
         }
     }
     literals[256] += 1;
-    ensure_two(&mut literals);
-    ensure_two(&mut distances);
     (literals, distances)
 }
 
-const CODE_LENGTH_ORDER: [usize; 19] = [16, 17, 18, 0, 8, 7, 9, 6, 10, 5, 11, 4, 12, 3, 13, 2, 14, 1, 15];
+fn encoded_bytes(bits: usize) -> usize { (bits + 3).div_ceil(8) + 4 }
+
+fn token_bits(lit_freq: &[u32; 286], dist_freq: &[u32; 30], lit_lengths: &[u8], dist_lengths: &[u8]) -> usize {
+    let lits: usize = lit_freq.iter().enumerate()
+        .map(|(s, &f)| f as usize * (usize::from(lit_lengths[s]) + if s >= 257 { usize::from(LENGTH_EXTRA[s - 257]) } else { 0 })).sum();
+    let dists: usize = dist_freq.iter().enumerate().map(|(s, &f)| f as usize * (usize::from(dist_lengths[s]) + usize::from(DISTANCE_EXTRA[s]))).sum();
+    lits + dists
+}
 
 fn write_code(output: &mut BitWriter, symbol: usize, codes: &[u16], lengths: &[u8]) { output.write_bits(u32::from(codes[symbol]), lengths[symbol]); }
 
-fn encode_dynamic(tokens: &[Token], input_len: usize) -> Vec<u8> {
-    let (literal_frequencies, distance_frequencies) = frequencies(tokens);
-    let literal_lengths = code_lengths(&literal_frequencies, 15);
-    let distance_lengths = code_lengths(&distance_frequencies, 15);
-    let literal_count = literal_lengths.iter().rposition(|&length| length != 0).unwrap().max(256) + 1;
-    let distance_count = distance_lengths.iter().rposition(|&length| length != 0).unwrap() + 1;
-    let all_lengths: Vec<_> = literal_lengths[..literal_count].iter().chain(&distance_lengths[..distance_count]).copied().collect();
-    let mut code_length_frequencies = [0_u32; 19];
-    for &length in &all_lengths { code_length_frequencies[length as usize] += 1; }
-    ensure_two(&mut code_length_frequencies);
-    let code_length_lengths = code_lengths(&code_length_frequencies, 7);
-    let code_length_count = CODE_LENGTH_ORDER.iter().rposition(|&symbol| code_length_lengths[symbol] != 0).unwrap().max(3) + 1;
-    let literal_codes = huffman_codes(&literal_lengths);
-    let distance_codes = huffman_codes(&distance_lengths);
-    let code_length_codes = huffman_codes(&code_length_lengths);
-
-    let mut output = BitWriter::new(input_len / 2);
-    output.write_bits(0b100, 3);
-    output.write_bits((literal_count - 257) as u32, 5);
-    output.write_bits((distance_count - 1) as u32, 5);
-    output.write_bits((code_length_count - 4) as u32, 4);
-    for &symbol in &CODE_LENGTH_ORDER[..code_length_count] { output.write_bits(u32::from(code_length_lengths[symbol]), 3); }
-    for &length in &all_lengths { write_code(&mut output, length as usize, &code_length_codes, &code_length_lengths); }
-    for token in tokens {
-        match *token {
-            Token::Literal(byte) => write_code(&mut output, byte as usize, &literal_codes, &literal_lengths),
+fn write_tokens(mut output: BitWriter, tokens: &[Token], lit_codes: &[u16], lit_lengths: &[u8], dist_codes: &[u16], dist_lengths: &[u8]) -> Vec<u8> {
+    for &token in tokens {
+        match token {
+            Token::Literal(byte) => write_code(&mut output, byte as usize, lit_codes, lit_lengths),
             Token::Match { length, distance } => {
                 let (length_symbol, length_extra, length_bits) = symbol_for(length as usize, &LENGTH_BASE, &LENGTH_EXTRA);
-                write_code(&mut output, 257 + length_symbol, &literal_codes, &literal_lengths);
+                write_code(&mut output, 257 + length_symbol, lit_codes, lit_lengths);
                 output.write_bits(length_extra, length_bits);
                 let (distance_symbol, distance_extra, distance_bits) = symbol_for(distance as usize, &DISTANCE_BASE, &DISTANCE_EXTRA);
-                write_code(&mut output, distance_symbol, &distance_codes, &distance_lengths);
+                write_code(&mut output, distance_symbol, dist_codes, dist_lengths);
                 output.write_bits(distance_extra, distance_bits);
             }
         }
     }
-    write_code(&mut output, 256, &literal_codes, &literal_lengths);
+    write_code(&mut output, 256, lit_codes, lit_lengths);
     sync_boundary(&mut output);
     output.finish_aligned()
 }
@@ -235,11 +204,43 @@ struct Segment { encoded: Vec<u8>, input_len: usize, crc: Hasher }
 fn encode_segment(buffer: Vec<u8>, prefix_len: usize, level: u8) -> Segment {
     let plain = &buffer[prefix_len..];
     let tokens = tokenize(&buffer, prefix_len, level);
-    let fixed = encode_fixed(&tokens, plain.len());
-    let dynamic = encode_dynamic(&tokens, plain.len());
-    let stored = encode_stored(plain);
-    let encoded = if dynamic.len() < fixed.len() { dynamic } else { fixed };
-    let encoded = if encoded.len() < stored.len() { encoded } else { stored };
+    let (raw_lit_freq, raw_dist_freq) = frequencies(&tokens);
+    let fixed_bytes = encoded_bytes(3 + token_bits(&raw_lit_freq, &raw_dist_freq, &FIXED_LIT.1, &FIXED_DIST.1));
+    let stored_bytes = plain.len() + plain.len().div_ceil(u16::MAX as usize) * 5;
+
+    let (mut lit_freq, mut dist_freq) = (raw_lit_freq, raw_dist_freq);
+    ensure_two(&mut lit_freq);
+    ensure_two(&mut dist_freq);
+    let lit_lengths = code_lengths(&lit_freq, 15);
+    let dist_lengths = code_lengths(&dist_freq, 15);
+    let lit_count = lit_lengths.iter().rposition(|&length| length != 0).unwrap().max(256) + 1;
+    let dist_count = dist_lengths.iter().rposition(|&length| length != 0).unwrap() + 1;
+    let mut raw_cl_freq = [0_u32; 19];
+    for &length in lit_lengths[..lit_count].iter().chain(&dist_lengths[..dist_count]) { raw_cl_freq[length as usize] += 1; }
+    let mut cl_freq = raw_cl_freq;
+    ensure_two(&mut cl_freq);
+    let cl_lengths = code_lengths(&cl_freq, 7);
+    let cl_count = CODE_LENGTH_ORDER.iter().rposition(|&symbol| cl_lengths[symbol] != 0).unwrap().max(3) + 1;
+    let cl_bits: usize = raw_cl_freq.iter().enumerate().map(|(symbol, &freq)| freq as usize * usize::from(cl_lengths[symbol])).sum();
+    let dynamic_bytes = encoded_bytes(17 + 3 * cl_count + cl_bits + token_bits(&raw_lit_freq, &raw_dist_freq, &lit_lengths, &dist_lengths));
+
+    let encoded = if stored_bytes <= dynamic_bytes.min(fixed_bytes) { encode_stored(plain) }
+    else if dynamic_bytes < fixed_bytes {
+        let (lit_codes, dist_codes, cl_codes) = (huffman_codes(&lit_lengths), huffman_codes(&dist_lengths), huffman_codes(&cl_lengths));
+        let mut output = BitWriter::new(dynamic_bytes);
+        output.write_bits(0b100, 3);
+        output.write_bits((lit_count - 257) as u32, 5);
+        output.write_bits((dist_count - 1) as u32, 5);
+        output.write_bits((cl_count - 4) as u32, 4);
+        for &symbol in &CODE_LENGTH_ORDER[..cl_count] { output.write_bits(u32::from(cl_lengths[symbol]), 3); }
+        for &length in lit_lengths[..lit_count].iter().chain(&dist_lengths[..dist_count]) { write_code(&mut output, length as usize, &cl_codes, &cl_lengths); }
+        write_tokens(output, &tokens, &lit_codes, &lit_lengths, &dist_codes, &dist_lengths)
+    } else {
+        let mut output = BitWriter::new(fixed_bytes);
+        output.write_bits(0b010, 3);
+        write_tokens(output, &tokens, &FIXED_LIT.0, &FIXED_LIT.1, &FIXED_DIST.0, &FIXED_DIST.1)
+    };
+    debug_assert_eq!(encoded.len(), stored_bytes.min(dynamic_bytes).min(fixed_bytes));
     let mut crc = Hasher::new();
     crc.update(plain);
     Segment { encoded, input_len: plain.len(), crc }

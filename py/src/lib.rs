@@ -33,7 +33,7 @@ fn python_read_error(error: io::Error) -> PyErr {
 enum Input { #[pyo3(transparent)] Bytes(PyBackedBytes), #[pyo3(transparent)] Path(PathBuf) }
 
 impl Input {
-    fn open(self) -> io::Result<Source> { match self { Self::Bytes(data) => Ok(Source::from_bytes(data.to_vec())), Self::Path(path) => Source::open(path) } }
+    fn open(self) -> io::Result<Source> { match self { Self::Bytes(data) => Ok(Source::from_shared(data)), Self::Path(path) => Source::open(path) } }
 }
 
 #[pyfunction(name = "_scan")]
@@ -127,7 +127,9 @@ impl PyIndexedReader {
         let options = DecodeOptions { threads, memory_limit, ..DecodeOptions::default() };
         py.detach(|| {
             let source = source.open()?;
-            let index = index.map(|index| Index::from_bytes(index.open()?.as_slice(), source.as_slice())).transpose()?;
+            let index = index.map(|index| match index {
+                Input::Bytes(bytes) => Index::from_bytes(&bytes, source.as_slice()), Input::Path(path) => Index::load(path, source.as_slice())
+            }).transpose()?;
             IndexedReader::from_source(source, index, options, cache_limit)
         }).map(|reader| Self(Mutex::new(reader))).map_err(python_error)
     }
@@ -140,7 +142,7 @@ impl PyIndexedReader {
             let mut output = vec![0; size as usize];
             reader.read_exact(&mut output)?;
             Ok(output)
-        }).map_err(python_error)
+        }).map_err(python_read_error)
     }
 
     fn seek(&self, py: Python<'_>, offset: i64, whence: i32) -> PyResult<u64> {

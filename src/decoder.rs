@@ -145,6 +145,14 @@ impl Decoder {
         Ok(DecodedBlock { decoded_len: output.len() as u64, output, encoded_len: self.tt.len(), crc, end_bit: bits.position() })
     }
 
+    /// Decode and check one block bounded by exact start/end markers, reusing working memory.
+    pub(crate) fn decode_checked(&mut self, data: &[u8], start_bit: u64, end_bit: u64, level: u8, expected_crc: u32) -> Result<Vec<u8>> {
+        if !(1..=9).contains(&level) { return Err(decode_error(start_bit, DecodeError::InvalidBlock)); }
+        let block = self.block(data, start_bit, level)?;
+        if block.crc != expected_crc || block.end_bit != end_bit { return Err(decode_error(block.end_bit, DecodeError::InvalidBlock)); }
+        Ok(block.output)
+    }
+
     /// Undo the Huffman, zero-run and move-to-front coding, leaving one byte of the sorted block in each `tt` entry.
     fn read_symbols(&mut self, bits: &mut Bits<'_>, block_size: usize) -> Result<()> {
         let mut recent = read_alphabet(bits)?;
@@ -174,7 +182,7 @@ impl Decoder {
                     (run, unit) = (0, 1);
                 }
                 if symbol == end_symbol { return Ok(()); }
-                if self.tt.len() == block_size { return Err(decode_error(bits.position(), DecodeError::InvalidBlock)); }
+                if self.tt.len() == block_size { return Err(decode_error(bits.position(), DecodeError::BlockOverflow)); }
                 self.tt.push(u32::from(move_to_front(&mut recent, symbol - 1)));
             }
         }
@@ -258,10 +266,7 @@ pub(crate) fn move_to_front(values: &mut [u8], index: usize) -> u8 {
 
 /// Decode and CRC-validate one bzip2 block bounded by two exact markers.
 pub fn decode_block(data: &[u8], start_bit: u64, end_bit: u64, level: u8, expected_crc: u32) -> Result<Vec<u8>> {
-    if !(1..=9).contains(&level) { return Err(decode_error(start_bit, DecodeError::InvalidBlock)); }
-    let block = Decoder::default().block(data, start_bit, level)?;
-    if block.crc != expected_crc || block.end_bit != end_bit { return Err(decode_error(block.end_bit, DecodeError::InvalidBlock)); }
-    Ok(block.output)
+    Decoder::default().decode_checked(data, start_bit, end_bit, level, expected_crc)
 }
 
 pub(crate) fn decode_error(bit_offset: u64, source: DecodeError) -> Error { Error::Decode { bit_offset, source } }
