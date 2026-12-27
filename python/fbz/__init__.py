@@ -212,11 +212,6 @@ class IndexedBzip2File(io.RawIOBase):
         self._checkClosed()
         return self._reader.seek(offset, whence)
 
-    def tell(self) -> int:
-        "Return the current uncompressed byte offset."
-        self._checkClosed()
-        return self._reader.tell()
-
     @property
     def size(self) -> int:
         "Total uncompressed length in bytes."

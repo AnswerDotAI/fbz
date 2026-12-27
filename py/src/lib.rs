@@ -156,8 +156,6 @@ impl PyIndexedReader {
         py.detach(|| self.0.lock().unwrap().seek(position)).map_err(|error| PyOSError::new_err(error.to_string()))
     }
 
-    fn tell(&self) -> u64 { self.0.lock().unwrap().position() }
-
     #[getter]
     fn size(&self) -> u64 { self.0.lock().unwrap().size() }
 

@@ -50,6 +50,7 @@ def test_seekable_file_and_persisted_index(tmp_path):
         assert handle.seek(99_990) == 99_990
         with pytest.raises(TypeError): handle.readinto(b"read only")
         assert handle.read(40) == plain[99_990:100_030]
+        assert handle.tell() == 100_030
         handle.seek(-17, io.SEEK_END)
         target = bytearray(20)
         assert handle.readinto(memoryview(target).cast("I")) == 17
