@@ -3,18 +3,12 @@ use std::{io::Read, thread};
 
 use crabz2::{Level, compress};
 use fbz::{
-    BLOCK_MAGIC, DecodeError, DecodeFormat, DecodeOptions, DecodeProgress, Error, MAX_DECODED_BLOCK, OutputSink, bz2_crc32, combine_stream_crc, decode_block,
-    decompress, decompress_to_writer_with_progress, output_pipe, scan,
+    DecodeError, DecodeFormat, DecodeOptions, DecodeProgress, Error, MAX_DECODED_BLOCK, OutputSink, bz2_crc32, combine_stream_crc, decode_block, decompress,
+    decompress_to_writer_with_progress, output_pipe,
 };
 #[cfg(feature = "index")] use fbz::{Index, IndexedReader, Source, build_index, decode_to_writer};
 
 fn patterned(size: usize) -> Vec<u8> { (0..size).map(|index| ((index * 37 + index / 251) & 255) as u8).collect() }
-
-fn append_bits(target: &mut Vec<bool>, value: u64, count: usize) { target.extend((0..count).rev().map(|shift| value >> shift & 1 != 0)); }
-
-fn pack(bits: &[bool]) -> Vec<u8> {
-    bits.chunks(8).map(|chunk| chunk.iter().fold(0, |byte, &bit| (byte << 1) | u8::from(bit)) << (8 - chunk.len())).collect()
-}
 
 #[test]
 fn crc_known_values_and_stream_combine() {
@@ -24,36 +18,13 @@ fn crc_known_values_and_stream_combine() {
 }
 
 #[test]
-fn scan_and_decode_block_handle_all_bit_alignments() {
-    for prefix in 0..8 {
-        let mut bits = Vec::new();
-        for byte in b"BZh9" { append_bits(&mut bits, u64::from(*byte), 8); }
-        bits.extend(std::iter::repeat_n(false, prefix));
-        append_bits(&mut bits, BLOCK_MAGIC, 48);
-        append_bits(&mut bits, 0x1234_5678, 32);
-        append_bits(&mut bits, 1, 1);
-        append_bits(&mut bits, 0x00ab_cdef, 24);
-        let data = pack(&bits);
-        let result = scan(&data).unwrap();
-        let [block] = result.blocks.as_slice() else { panic!("expected one block, found {:?}", result.blocks); };
-        assert_eq!(block.bit_offset, 32 + prefix as u64);
-        assert_eq!(block.expected_crc, 0x1234_5678);
-        assert!(block.randomized);
-        assert_eq!(block.orig_ptr, 0x00ab_cdef);
-    }
-    assert!(matches!(scan(b"not bzip2"), Err(Error::InvalidStreamHeader)));
-
+fn decode_block_reads_single_block() {
     const HELLO: &[u8] = &[
         0x42, 0x5a, 0x68, 0x39, 0x31, 0x41, 0x59, 0x26, 0x53, 0x59, 0x71, 0x1c, 0x50, 0xc0, 0x00, 0x00, 0x03, 0xd9, 0x80, 0x00, 0x10, 0x40, 0x00, 0x10, 0x00,
         0x3a, 0x44, 0x90, 0x10, 0x20, 0x00, 0x31, 0x03, 0x40, 0xd0, 0x29, 0x80, 0x1e, 0xa2, 0xe0, 0x4c, 0xed, 0x69, 0xe0, 0xe1, 0x77, 0x24, 0x53, 0x85, 0x09,
         0x07, 0x11, 0xc5, 0x0c, 0x00,
     ];
-    let scanned = scan(HELLO).unwrap();
-    let block = &scanned.blocks[0];
-    let end = &scanned.stream_ends[0];
-    let out = decode_block(HELLO, block.bit_offset, end.bit_offset, 9, block.expected_crc).unwrap();
-    assert_eq!(out, b"hello crabz2\n");
-    assert_eq!(combine_stream_crc(0, block.expected_crc), end.expected_stream_crc);
+    assert_eq!(decode_block(HELLO, 32, 356, 9, bz2_crc32(b"hello crabz2\n")).unwrap(), b"hello crabz2\n");
 }
 
 #[test]

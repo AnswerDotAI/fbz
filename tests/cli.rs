@@ -258,7 +258,7 @@ fn gzip_compression_supports_stdin_stdout_and_default_names() {
     child.stdin.take().unwrap().write_all(&plain).unwrap();
     let compressed = child.wait_with_output().unwrap();
     assert!(compressed.status.success());
-    assert_eq!(fbz::gzip::decompress(&compressed.stdout).unwrap(), plain);
+    assert_eq!(fbz::gzip::decompress(&compressed.stdout, fbz::DecodeOptions::default()).unwrap(), plain);
 
     let directory = tempfile::tempdir().unwrap();
     let input = directory.path().join("named");
@@ -271,7 +271,7 @@ fn gzip_compression_supports_stdin_stdout_and_default_names() {
     fs::write(&removed, &plain).unwrap();
     let result = binary().args(["c", "--format", "gzip", "--rm", removed.to_str().unwrap(), "-o", "-"]).output().unwrap();
     assert!(result.status.success());
-    assert_eq!(fbz::gzip::decompress(&result.stdout).unwrap(), plain);
+    assert_eq!(fbz::gzip::decompress(&result.stdout, fbz::DecodeOptions::default()).unwrap(), plain);
     assert!(!removed.exists());
 }
 
@@ -461,7 +461,7 @@ fn commands_aliases_and_implicit_paths_are_unambiguous() {
     for command in ["c", "compress"] {
         let output = binary().current_dir(directory.path()).args([command, "plain", "--format", "gzip", "-o", "-"]).output().unwrap();
         assert!(output.status.success(), "{}", String::from_utf8_lossy(&output.stderr));
-        assert_eq!(fbz::gzip::decompress(&output.stdout).unwrap(), plain);
+        assert_eq!(fbz::gzip::decompress(&output.stdout, fbz::DecodeOptions::default()).unwrap(), plain);
     }
     for args in [
         vec!["payload.gz"], vec!["d", "payload.gz"], vec!["decompress", "payload.gz"], vec!["-qP1", "d", "payload.gz"], vec!["-P", "1", "payload.gz"],
@@ -1025,4 +1025,40 @@ fn zip_rejects_encryption_unsupported_methods_and_duplicate_paths() {
 
     let duplicate = zip_bytes(&[("same.txt", b"first", ZipMethod::Deflate), ("same.txt", b"second", ZipMethod::Deflate)]);
     rejected(directory.path(), "duplicate.zip", &duplicate, "central directory contains duplicate entry names");
+}
+
+#[test]
+#[cfg(unix)]
+fn cli_refuses_aliased_overwrite_skips_dangling_symlink_and_reads_fifo() {
+    use std::os::unix::fs::{OpenOptionsExt, PermissionsExt};
+    let dir = tempfile::tempdir().unwrap();
+    let src = dir.path().join("b.txt");
+    fs::write(&src, b"keep me").unwrap();
+    let hard = dir.path().join("alias.txt");
+    fs::hard_link(&src, &hard).unwrap();
+    for (inp, out) in [("./b.txt", "b.txt"), ("b.txt", "alias.txt")] {
+        let aliased = binary().current_dir(dir.path()).args(["c", "--format", "gzip", inp, "-o", out, "--force", "--rm"]).output().unwrap();
+        assert!(!aliased.status.success());
+    }
+    assert_eq!(fs::read(&src).unwrap(), b"keep me");
+
+    let dangling = dir.path().join("out.gz");
+    std::os::unix::fs::symlink(dir.path().join("missing"), &dangling).unwrap();
+    let skipped = binary().args(["c", "--format", "gzip", "--skip-existing", src.to_str().unwrap(), "-o", dangling.to_str().unwrap()]).output().unwrap();
+    assert!(skipped.status.success(), "{}", String::from_utf8_lossy(&skipped.stderr));
+    assert!(fs::symlink_metadata(&dangling).unwrap().file_type().is_symlink());
+
+    let fifo = dir.path().join("stream.gz");
+    let cpath = std::ffi::CString::new(fifo.as_os_str().as_encoded_bytes()).unwrap();
+    assert_eq!(unsafe { libc::mkfifo(cpath.as_ptr(), 0o700) }, 0);
+    let fifo_out = dir.path().join("from_fifo.txt");
+    let (writer_path, gz) = (fifo.clone(), gzip_bytes(b"from fifo"));
+    let writer = std::thread::spawn(move || fs::write(writer_path, gz));
+    let decoded = binary().args([fifo.to_str().unwrap(), "-o", fifo_out.to_str().unwrap()]).output().unwrap();
+    let _unblock = (!decoded.status.success()).then(|| fs::OpenOptions::new().read(true).custom_flags(libc::O_NONBLOCK).open(&fifo));
+    let written = writer.join().unwrap();
+    assert!(decoded.status.success(), "{}", String::from_utf8_lossy(&decoded.stderr));
+    written.unwrap();
+    assert_eq!(fs::read(&fifo_out).unwrap(), b"from fifo");
+    assert_eq!(fs::metadata(&fifo_out).unwrap().permissions().mode() & 0o111, 0);
 }

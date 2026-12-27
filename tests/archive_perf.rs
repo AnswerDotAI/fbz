@@ -1,11 +1,10 @@
-use io::ErrorKind;
 use std::env;
 use std::path::{Path, PathBuf};
 use std::{fs, io::{self, Write}, process::Command, time::{Duration, Instant}};
 use tar::{Builder, Header};
 
 use crabz2::{Level, compress};
-use fbz::{DecodeOptions, OutputSink, gzip as gzip_decoder};
+use fbz::{DecodeOptions, gzip as gzip_decoder};
 use flate2::{Compression, write::GzEncoder};
 
 mod support;
@@ -122,14 +121,10 @@ impl CadenceSink {
     fn milestone(&self, bytes: usize) -> Duration { self.events.iter().find(|(total, _)| *total >= bytes).unwrap().1 }
 }
 
-impl OutputSink for CadenceSink {
-    fn write_borrowed(&mut self, buffer: &[u8]) -> io::Result<()> { self.record(buffer.len()); Ok(()) }
+impl Write for CadenceSink {
+    fn write(&mut self, buffer: &[u8]) -> io::Result<usize> { self.record(buffer.len()); Ok(buffer.len()) }
 
-    fn write_owned_from(&mut self, buffer: Vec<u8>, start: usize) -> io::Result<()> {
-        let bytes = buffer.len().checked_sub(start).ok_or_else(|| io::Error::new(ErrorKind::InvalidInput, "owned chunk start exceeds its length"))?;
-        self.record(bytes);
-        Ok(())
-    }
+    fn flush(&mut self) -> io::Result<()> { Ok(()) }
 }
 
 #[test]
@@ -141,7 +136,7 @@ fn tgz_output_cadence() {
     let options = DecodeOptions { threads: requested_threads(), ..DecodeOptions::default() };
     let threads = options.resolved_threads();
     let mut output = CadenceSink::new();
-    let report = gzip_decoder::decompress_to_sink_with_options_and_progress(&encoded, &mut output, options, |_| {}).unwrap();
+    let report = gzip_decoder::decompress_to_writer(&encoded, &mut output, options).unwrap();
     let elapsed = output.started.elapsed();
     assert_eq!(output.bytes, archive.len());
     assert_eq!(report.decoded_len, archive.len() as u64);

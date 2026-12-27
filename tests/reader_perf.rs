@@ -24,8 +24,8 @@ fn writer_run(path: &Path, codec: Codec) -> Duration {
     let source = Source::open(path).unwrap();
     match codec {
         Codec::Bzip2 => decompress_to_writer(source.as_slice(), &mut io::sink(), DecodeOptions::default()).unwrap(),
-        Codec::Gzip => { gzip::decompress_to_writer_with_options(source.as_slice(), &mut io::sink(), DecodeOptions::default()).unwrap(); }
-        Codec::Lz4 => { lz4::decompress_to_writer_with_options(source.as_slice(), &mut io::sink(), DecodeOptions::default()).unwrap(); }
+        Codec::Gzip => { gzip::decompress_to_writer(source.as_slice(), &mut io::sink(), DecodeOptions::default()).unwrap(); }
+        Codec::Lz4 => { lz4::decompress_to_writer(source.as_slice(), &mut io::sink(), DecodeOptions::default()).unwrap(); }
     }
     started.elapsed()
 }

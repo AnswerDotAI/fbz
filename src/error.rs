@@ -21,14 +21,13 @@ impl error::Error for DecodeError {}
 
 #[derive(Debug)]
 pub enum Error {
-    InvalidStreamHeader, InvalidGzip(String), InvalidLz4(String), InvalidZip(String), UnsupportedFormat(String),
-    Decode { bit_offset: u64, source: DecodeError }, InvalidIndex(String), InvalidConfiguration(String), Io(io::Error)
+    InvalidGzip(String), InvalidLz4(String), InvalidZip(String), UnsupportedFormat(String), Decode { bit_offset: u64, source: DecodeError },
+    InvalidIndex(String), InvalidConfiguration(String), Io(io::Error)
 }
 
 impl Display for Error {
     fn fmt(&self, f: &mut Formatter<'_>) -> fmt::Result {
         match self {
-            Self::InvalidStreamHeader => write!(f, "input does not start with a bzip2 BZh1-BZh9 header"),
             Self::InvalidGzip(message) => write!(f, "invalid gzip stream: {message}"), Self::InvalidLz4(message) => write!(f, "invalid LZ4 frame: {message}"),
             Self::InvalidZip(message) => write!(f, "invalid ZIP archive: {message}"), Self::UnsupportedFormat(message) => f.write_str(message),
             Self::Decode { bit_offset, source } => write!(f, "bzip2 decode error at bit {bit_offset}: {source}"),

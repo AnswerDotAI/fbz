@@ -1,6 +1,6 @@
 use std::{fs, io, path::Path, sync::Arc};
 
-#[cfg(feature = "mmap")] use memmap2::MmapOptions;
+#[cfg(feature = "mmap")] use {memmap2::MmapOptions, std::io::Read};
 
 #[derive(Clone)]
 pub struct Source(Arc<dyn AsRef<[u8]> + Send + Sync>);
@@ -13,8 +13,14 @@ impl Source {
     pub fn open(path: impl AsRef<Path>) -> io::Result<Self> {
         #[cfg(feature = "mmap")]
         {
-            let file = fs::File::open(path)?;
-            if file.metadata()?.len() == 0 { return Ok(Self::from_bytes(Vec::new())); }
+            let mut file = fs::File::open(path)?;
+            let meta = file.metadata()?;
+            if !meta.is_file() {
+                let mut data = Vec::new();
+                file.read_to_end(&mut data)?;
+                return Ok(Self::from_bytes(data));
+            }
+            if meta.len() == 0 { return Ok(Self::from_bytes(Vec::new())); }
             // SAFETY: the read-only mapping owns no borrowed file state and `Mmap`
             // keeps the mapping alive until the last cloned `Source` is dropped.
             let mmap = unsafe { MmapOptions::new().map(&file)? };

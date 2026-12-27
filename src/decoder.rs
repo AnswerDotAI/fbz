@@ -1,4 +1,4 @@
-use crate::{BLOCK_MAGIC, DecodeError, Error, Result, bz2_crc32};
+use crate::{DecodeError, Error, Result, bz2_crc32, format::BLOCK_MAGIC};
 
 pub const MAX_ENCODED_BLOCK: usize = 900_000;
 /// Five encoded bytes can stand for 259: four equal bytes, then a count of up to 255 more.

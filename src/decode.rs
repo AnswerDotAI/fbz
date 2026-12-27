@@ -1,11 +1,11 @@
 #[cfg(feature = "index")] use std::io::{self, Write};
 use std::{mem, thread};
 
-use crate::{
-    BLOCK_MAGIC, DecodeError, DecodeFormat, END_MAGIC, Error, MAX_DECODED_BLOCK, OutputSink, Result, combine_stream_crc,
-    decoder::{Bits, DecodedBlock, Decoder, decode_error}, format::scan_with_pool, pipeline::{Job, PipelineLimits, run_ordered, thread_pool}
-};
 #[cfg(feature = "index")] use crate::{BlockIndex, Index, StreamIndex, WriterSink};
+use crate::{
+    DecodeError, DecodeFormat, Error, MAX_DECODED_BLOCK, OutputSink, Result, combine_stream_crc, decoder::{Bits, DecodedBlock, Decoder, decode_error},
+    format::{BLOCK_MAGIC, END_MAGIC, scan_with_pool}, pipeline::{Job, PipelineLimits, Workers, run_ordered, thread_pool}
+};
 
 pub const DEFAULT_MEMORY_LIMIT: usize = 1024 * 1024 * 1024;
 
@@ -107,8 +107,8 @@ fn decode(data: &[u8], output: &mut impl OutputSink, options: DecodeOptions, pro
     let jobs: Vec<_> = candidates.iter().enumerate().filter(|&(_, &bit)| first.is_none() || bit != FIRST_BLOCK)
         .map(|(key, &bit)| Job { key, reservation: MAX_DECODED_BLOCK, payload: bit }).collect();
     run_ordered(
-        &pool, &jobs, PipelineLimits { memory: options.memory_limit, active: usize::MAX }, |decoder: &mut Decoder, &start| decoder.block(data, start, 9),
-        |block| block.as_ref().map_or(0, |block| block.output.len()), |results| {
+        Workers::Pool(&pool), &jobs, PipelineLimits { memory: options.memory_limit, active: usize::MAX },
+        |decoder: &mut Decoder, &start| decoder.block(data, start, 9), |block| block.as_ref().map_or(0, |block| block.output.len()), |results| {
             assemble(data, output, progress, |start, _| {
                 if start == FIRST_BLOCK && let Some(first) = first.take() { return Ok(first); }
                 let key = candidates.binary_search(&start).map_err(|_| decode_error(start, DecodeError::Truncated))?;

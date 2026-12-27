@@ -301,58 +301,58 @@ pub(crate) fn compress_bytes_serial(data: &[u8], level: u8) -> (Vec<u8>, EncodeR
 }
 
 pub struct Encoder<W: Write> {
-    output: Option<W>, options: EncodeOptions, pipeline: StreamingOrdered<Result<Segment>>, buffer: Vec<u8>, prefix_len: usize, segment_size: usize,
-    reservation: usize, crc: Hasher, input_len: u64, output_len: u64
+    output: W, level: u8, pipeline: StreamingOrdered<Segment>, buffer: Vec<u8>, prefix_len: usize, segment_size: usize, crc: Hasher, input_len: u64,
+    output_len: u64
 }
 
 impl<W: Write> Encoder<W> {
     pub fn new(output: W, options: EncodeOptions) -> Result<Self> {
         let options = validate_options(options)?;
-        let options = EncodeOptions { level: Some(options.level_or(6)), ..options };
+        let level = options.level_or(6);
         let segment_size = segment_size(options.memory_limit)?;
         let reservation = reservation(segment_size);
-        let workers = options.resolved_threads().min((options.memory_limit / reservation).max(1));
-        Ok(Self { output: Some(output), options, pipeline: StreamingOrdered::new(workers, options.memory_limit, "fbz-deflate")?,
-            buffer: Vec::with_capacity(segment_size + WINDOW_SIZE), prefix_len: 0, segment_size, reservation, crc: Hasher::new(), input_len: 0, output_len: 0 })
+        Ok(Self { output, level, pipeline: StreamingOrdered::new(options.resolved_threads(), options.memory_limit, reservation, "fbz-deflate")?,
+            buffer: Vec::new(), prefix_len: 0, segment_size, crc: Hasher::new(), input_len: 0, output_len: 0 })
     }
 
     fn commit_next(&mut self) -> Result<()> {
-        let segment = self.pipeline.take_next()??;
-        self.output.as_mut().unwrap().write_all(&segment.encoded)?;
+        let segment = self.pipeline.take_next()?;
+        self.output.write_all(&segment.encoded)?;
         self.crc.combine(&segment.crc);
         self.input_len += segment.input_len as u64;
         self.output_len += segment.encoded.len() as u64;
         Ok(())
     }
 
-    fn submit_buffer(&mut self) -> Result<()> {
+    fn submit_buffer(&mut self, keep_window: bool) -> Result<()> {
         if self.buffer.len() == self.prefix_len { return Ok(()); }
-        while !self.pipeline.can_submit(self.reservation) { self.commit_next()?; }
-        let mut next = Vec::with_capacity(self.segment_size + WINDOW_SIZE);
-        let keep = self.buffer.len().min(WINDOW_SIZE);
-        next.extend_from_slice(&self.buffer[self.buffer.len() - keep..]);
+        while !self.pipeline.can_submit() { self.commit_next()?; }
+        let (next, keep) = if keep_window {
+            let keep = self.buffer.len().min(WINDOW_SIZE);
+            let mut next = Vec::with_capacity(keep + self.segment_size);
+            next.extend_from_slice(&self.buffer[self.buffer.len() - keep..]);
+            (next, keep)
+        } else { (Vec::new(), 0) };
         let buffer = mem::replace(&mut self.buffer, next);
-        let prefix_len = self.prefix_len;
-        let level = self.options.level.unwrap();
+        let (prefix_len, level) = (self.prefix_len, self.level);
         self.prefix_len = keep;
-        self.pipeline.submit(self.reservation, move || Ok(encode_segment(buffer, prefix_len, level)))
+        self.pipeline.submit(move || encode_segment(buffer, prefix_len, level))
     }
 
-    fn flush_segments(&mut self) -> Result<()> {
-        self.submit_buffer()?;
+    fn flush_segments(&mut self, keep_window: bool) -> Result<()> {
+        self.submit_buffer(keep_window)?;
         while self.pipeline.has_pending() { self.commit_next()?; }
         Ok(())
     }
 
     pub fn finish(mut self) -> Result<(W, EncodeReport)> {
-        self.flush_segments()?;
+        self.flush_segments(false)?;
         let final_block = final_block();
-        let output = self.output.as_mut().unwrap();
-        output.write_all(&final_block)?;
-        output.flush()?;
+        self.output.write_all(&final_block)?;
+        self.output.flush()?;
         self.output_len += final_block.len() as u64;
         let report = EncodeReport { input_len: self.input_len, output_len: self.output_len, crc: self.crc.finalize() };
-        Ok((self.output.take().unwrap(), report))
+        Ok((self.output, report))
     }
 }
 
@@ -360,16 +360,17 @@ impl<W: Write> Write for Encoder<W> {
     fn write(&mut self, mut bytes: &[u8]) -> io::Result<usize> {
         let total = bytes.len();
         while !bytes.is_empty() {
+            if self.buffer.is_empty() { self.buffer.reserve(self.segment_size); }
             let used = self.buffer.len() - self.prefix_len;
             let take = bytes.len().min(self.segment_size - used);
             self.buffer.extend_from_slice(&bytes[..take]);
             bytes = &bytes[take..];
-            if self.buffer.len() - self.prefix_len == self.segment_size { self.submit_buffer().map_err(Error::into_io)?; }
+            if self.buffer.len() - self.prefix_len == self.segment_size { self.submit_buffer(true).map_err(Error::into_io)?; }
         }
         Ok(total)
     }
 
-    fn flush(&mut self) -> io::Result<()> { self.flush_segments().map_err(Error::into_io)?; self.output.as_mut().unwrap().flush() }
+    fn flush(&mut self) -> io::Result<()> { self.flush_segments(true).map_err(Error::into_io)?; self.output.flush() }
 }
 
 pub fn compress_to_writer(input: &mut impl Read, output: &mut impl Write, options: EncodeOptions) -> Result<EncodeReport> {

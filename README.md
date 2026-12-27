@@ -163,7 +163,7 @@ Human-readable `list` output labels each input when given multiple files; JSON o
 
 ## Python
 
-The Python API exposes compression, decompression, validation, and streaming reads for all three stream formats. Bzip2 additionally supports indexed seeking and structural scanning.
+The Python API exposes compression, decompression, validation, and streaming reads for all three stream formats. Bzip2 additionally supports indexed seeking.
 
 ### One-shot compression
 
@@ -216,20 +216,6 @@ with fbz.open_indexed("dump.xml.bz2", index="dump.xml.bz2.fbz2i") as f:
 
 Building an index fully decodes into a sink but does not write or retain the plaintext. Indexes contain compressed and decoded block offsets and are bound to the exact compressed source by its length and BLAKE3 hash. Loading one verifies that identity without decoding the whole payload; subsequent reads decode only the blocks needed for the requested range and cache recent blocks. `cache_limit` controls that cache. Path sources are memory-mapped, while bytes-like sources stay in memory.
 
-### Structural scanning
-
-`scan` cheaply finds candidate stream headers and bit-level block markers without decoding:
-
-```python
-import bz2
-from fbz import scan
-
-result = scan(bz2.compress(b"hello"))
-assert result.blocks[0].bit_offset == 32
-```
-
-Scan results are deliberately untrusted candidates. Use `test`, `decompress`, `build_index`, or successfully exhaust a streaming reader when validation is required.
-
 ## Rust
 
 Add `fbz` with `default-features = false` for the minimal pure-Rust parallel codec library (bzip2, gzip/raw-DEFLATE, LZ4, and streaming ZIP creation; only `rayon`, `crc32fast`, and `twox-hash`):
@@ -276,17 +262,17 @@ fn main() -> fbz::Result<()> {
 The in-repo gzip decoder is available separately so callers can choose explicitly:
 
 ```rust
-let plain = fbz::gzip::decompress(&compressed_gzip)?;
+let plain = fbz::gzip::decompress(&compressed_gzip, DecodeOptions::default())?;
 ```
 
-`gzip::decompress_to_writer` and `gzip::decompress_to_writer_with_options` return a validated report containing gzip member metadata, each DEFLATE block's kind and ranges, and counts of accepted speculative and serial-fallback chunks. They support stored, fixed-Huffman, and dynamic-Huffman blocks, optional gzip headers, and concatenated members.
+`gzip::decompress_to_writer` and `gzip::decompress_to_writer_with_progress` return a validated report containing gzip member metadata, each DEFLATE block's kind and ranges, and counts of accepted speculative and serial-fallback chunks. They support stored, fixed-Huffman, and dynamic-Huffman blocks, optional gzip headers, and concatenated members.
 
-The raw shared codec is available as `fbz::deflate::decompress_to_sink_with_options_and_progress`; gzip framing and ZIP extraction both use this exact decoder.
+Gzip framing and ZIP extraction share the same in-repo raw DEFLATE decoder.
 
 The in-repo LZ4 frame decoder has the same one-shot, writer, options, progress, and report shapes as gzip:
 
 ```rust
-let plain = fbz::lz4::decompress(&compressed_lz4)?;
+let plain = fbz::lz4::decompress(&compressed_lz4, DecodeOptions::default())?;
 ```
 
 It accepts standard independent or linked blocks, stored blocks, all four standard block maxima, optional block/content checksums and sizes, concatenated frames, and skippable frames. External dictionaries and the obsolete legacy frame format are intentionally unsupported.

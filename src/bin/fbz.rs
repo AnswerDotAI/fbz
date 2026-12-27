@@ -166,6 +166,23 @@ fn cli_args() -> Vec<std::ffi::OsString> {
 #[derive(Clone, Copy, Debug, PartialEq, Eq, ValueEnum)]
 enum CompressionFormat { Bzip2, Gzip, Lz4, TarBzip2, TarGzip, TarLz4, Zip }
 
+impl CompressionFormat {
+    fn from_path(path: &Path) -> Option<Self> {
+        let tar = is_tar_archive(&path.to_string_lossy());
+        Some(match Format::from_path(path)? {
+            Format::Bzip2 => { if tar { Self::TarBzip2 } else { Self::Bzip2 } } Format::Gzip => { if tar { Self::TarGzip } else { Self::Gzip } }
+            Format::Lz4 => { if tar { Self::TarLz4 } else { Self::Lz4 } } Format::Zip => Self::Zip
+        })
+    }
+
+    fn suffix(self) -> &'static str {
+        match self {
+            Self::Bzip2 => ".bz2", Self::Gzip => ".gz", Self::Lz4 => ".lz4", Self::TarBzip2 => ".tar.bz2", Self::TarGzip => ".tar.gz",
+            Self::TarLz4 => ".tar.lz4", Self::Zip => ".zip"
+        }
+    }
+}
+
 fn main() -> ExitCode {
     match run(Cli::parse_from(cli_args())) { Ok(()) => ExitCode::SUCCESS, Err(error) => { eprintln!("fbz: {error}"); ExitCode::from(exit_status(&error)) } }
 }
@@ -194,17 +211,13 @@ fn validate_inputs(inputs: &[String], stdin: bool) -> Result<()> {
     Ok(())
 }
 
-fn inferred_compression_format(path: &Path) -> Option<CompressionFormat> {
-    let tar = is_tar_archive(&path.to_string_lossy());
-    Some(match Format::from_path(path)? {
-        Format::Bzip2 => { if tar { CompressionFormat::TarBzip2 } else { CompressionFormat::Bzip2 } }
-        Format::Gzip => { if tar { CompressionFormat::TarGzip } else { CompressionFormat::Gzip } }
-        Format::Lz4 => { if tar { CompressionFormat::TarLz4 } else { CompressionFormat::Lz4 } } Format::Zip => CompressionFormat::Zip
-    })
+fn require_single_output(write: &WriteArgs, inputs: &[String]) -> Result<()> {
+    if write.output.is_some() && inputs.len() != 1 { return Err(invalid("--output requires exactly one input")); }
+    Ok(())
 }
 
 fn compression_format(cli: &CompressArgs) -> Result<CompressionFormat> {
-    let inferred = cli.write.output.as_deref().filter(|path| *path != Path::new("-")).and_then(inferred_compression_format);
+    let inferred = cli.write.output.as_deref().filter(|path| *path != Path::new("-")).and_then(CompressionFormat::from_path);
     match (cli.format, inferred) {
         (Some(explicit), Some(inferred)) if explicit != inferred => Err(invalid("--format conflicts with the --output filename")),
         (Some(explicit), _) | (None, Some(explicit)) => Ok(explicit),
@@ -224,13 +237,7 @@ fn append_suffix(path: PathBuf, suffix: &str) -> PathBuf {
     os.into()
 }
 
-fn compressed_output(input: &str, format: CompressionFormat, directory: Option<&Path>) -> PathBuf {
-    let suffix = match format {
-        CompressionFormat::Bzip2 => ".bz2", CompressionFormat::Gzip => ".gz", CompressionFormat::Lz4 => ".lz4", CompressionFormat::TarBzip2 => ".tar.bz2",
-        CompressionFormat::TarGzip => ".tar.gz", CompressionFormat::TarLz4 => ".tar.lz4", CompressionFormat::Zip => ".zip"
-    };
-    append_suffix(placed(input, directory), suffix)
-}
+fn compressed_output(input: &str, format: CompressionFormat, directory: Option<&Path>) -> PathBuf { append_suffix(placed(input, directory), format.suffix()) }
 
 fn run_compress(cli: &CompressArgs, common: &Common) -> Result<()> {
     validate_inputs(&cli.inputs, true)?;
@@ -243,7 +250,7 @@ fn run_compress(cli: &CompressArgs, common: &Common) -> Result<()> {
         CompressionFormat::Zip => return compress_archive(cli, format, None, common)
     };
     if cli.filters.is_set() { return Err(invalid("archive selection options require tar or ZIP compression")); }
-    if cli.write.output.is_some() && cli.inputs.len() != 1 { return Err(invalid("--output requires exactly one input")); }
+    require_single_output(&cli.write, &cli.inputs)?;
     compress_streams(cli, format, codec, common)
 }
 
@@ -290,7 +297,7 @@ fn should_extract(cli: &DecompressArgs, input: &str) -> bool { cli.extract || (c
 
 fn run_decode(cli: &DecompressArgs, options: DecodeOptions, quiet: bool) -> Result<()> {
     validate_inputs(&cli.inputs, true)?;
-    if cli.write.output.is_some() && cli.inputs.len() != 1 { return Err(invalid("--output requires exactly one input")); }
+    require_single_output(&cli.write, &cli.inputs)?;
     if cli.write.output.is_some() && cli.inputs.iter().any(|input| is_zip_archive(input)) { return Err(invalid("--output is not supported for ZIP archives")); }
     if cli.write.skip_existing && cli.inputs.iter().any(|input| should_extract(cli, input)) {
         return Err(invalid("--skip-existing is not supported when extracting archives"));
@@ -312,9 +319,9 @@ fn run_decode(cli: &DecompressArgs, options: DecodeOptions, quiet: bool) -> Resu
 
 fn run_index(cli: &IndexArgs, options: DecodeOptions, quiet: bool) -> Result<()> {
     validate_inputs(&cli.inputs, false)?;
-    if cli.write.output.is_some() && cli.inputs.len() != 1 { return Err(invalid("--output requires exactly one input")); }
+    require_single_output(&cli.write, &cli.inputs)?;
     for input in &cli.inputs {
-        let output = cli.write.output.clone().unwrap_or_else(|| format!("{input}.fbz2i").into());
+        let output = cli.write.output.clone().unwrap_or_else(|| append_suffix(PathBuf::from(input), ".fbz2i"));
         write_output(&output, None, &cli.write, quiet, |writer| {
             let index = DecodeInput::open(input, options, cli.max_output, quiet)?.index()?;
             writer.write_all(&index.to_bytes()).map_err(Error::from)
@@ -391,25 +398,33 @@ impl DecodeInput {
                 print_bzip2_report(label, data.len() as u64, decoded, &streams, blocks.len());
                 None
             }
-            Format::Gzip => emit_listing(
-                input, label, json, "gzip", &gzip::decompress_to_writer_with_options_and_progress(data, &mut sink, self.options, progress)?, print_gzip_report),
-            Format::Lz4 => emit_listing(
-                input, label, json, "lz4", &lz4::decompress_to_writer_with_options_and_progress(data, &mut sink, self.options, progress)?, print_lz4_report),
+            Format::Gzip => {
+                emit_listing(input, label, json, "gzip", &gzip::decompress_to_writer_with_progress(data, &mut sink, self.options, progress)?, print_gzip_report)
+            }
+            Format::Lz4 => {
+                emit_listing(input, label, json, "lz4", &lz4::decompress_to_writer_with_progress(data, &mut sink, self.options, progress)?, print_lz4_report)
+            }
             Format::Zip => emit_listing(input, label, json, "zip", &zip_extract::validate(data, self.options, self.max_output, progress)?, print_zip_report),
         })
     }
 }
 
-struct LimitedOutput<W> { inner: W, written: usize, limit: Option<usize> }
+enum LimitKind { Output, ZipEntry }
+
+pub(crate) struct LimitedOutput<W> { inner: W, written: u64, limit: Option<u64>, kind: LimitKind }
 
 impl<W> LimitedOutput<W> {
-    fn new(inner: W, limit: Option<usize>) -> Self { Self { inner, written: 0, limit } }
+    fn new(inner: W, limit: Option<usize>) -> Self { Self { inner, written: 0, limit: limit.map(|n| n as u64), kind: LimitKind::Output } }
+
+    pub(crate) fn zip_entry(inner: W, expected: u64) -> Self { Self { inner, written: 0, limit: Some(expected), kind: LimitKind::ZipEntry } }
 
     fn check(&self, count: usize) -> io::Result<()> {
-        if self.limit.is_some_and(|limit| self.written.saturating_add(count) > limit) {
-            return Err(io::Error::new(ErrorKind::InvalidData, format!("decoded output exceeds {}", format_bytes(self.limit.unwrap() as u64))));
-        }
-        Ok(())
+        let Some(limit) = self.limit.filter(|&limit| self.written.saturating_add(count as u64) > limit) else { return Ok(()); };
+        let msg = match self.kind {
+            LimitKind::Output => format!("decoded output exceeds {}", format_bytes(limit)),
+            LimitKind::ZipEntry => format!("ZIP entry exceeds its declared {limit}-byte size"),
+        };
+        Err(io::Error::new(ErrorKind::InvalidData, msg))
     }
 }
 
@@ -417,17 +432,18 @@ impl<W: Write> Write for LimitedOutput<W> {
     fn write(&mut self, buffer: &[u8]) -> io::Result<usize> {
         self.check(buffer.len())?;
         let written = self.inner.write(buffer)?;
-        self.written += written;
+        self.written += written as u64;
         Ok(written)
     }
 
     fn flush(&mut self) -> io::Result<()> { self.inner.flush() }
 }
+
 impl<W: OutputSink> OutputSink for LimitedOutput<W> {
     fn write_borrowed(&mut self, buffer: &[u8]) -> io::Result<()> {
         self.check(buffer.len())?;
         self.inner.write_borrowed(buffer)?;
-        self.written += buffer.len();
+        self.written += buffer.len() as u64;
         Ok(())
     }
 
@@ -435,7 +451,7 @@ impl<W: OutputSink> OutputSink for LimitedOutput<W> {
         let length = buffer.get(start..).ok_or_else(|| io::Error::new(ErrorKind::InvalidInput, "owned chunk start exceeds its length"))?.len();
         self.check(length)?;
         self.inner.write_owned_from(buffer, start)?;
-        self.written += length;
+        self.written += length as u64;
         Ok(())
     }
 
@@ -496,10 +512,20 @@ impl ProgressDisplay {
 
 impl Drop for ProgressDisplay { fn drop(&mut self) { self.finish(); } }
 
+fn same_file(a: &Path, b: &Path) -> bool {
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::MetadataExt;
+        matches!((fs::symlink_metadata(a), fs::symlink_metadata(b)), (Ok(ma), Ok(mb)) if ma.dev() == mb.dev() && ma.ino() == mb.ino())
+    }
+    #[cfg(not(unix))]
+    { fs::canonicalize(a).ok().zip(fs::canonicalize(b).ok()).is_some_and(|(a, b)| a == b) }
+}
+
 /// Write the converted form of `input` with its modification time and permissions, then remove `input` if asked.
 fn convert(input: &str, output: &Path, args: &WriteArgs, remove_input: bool, quiet: bool, write: impl FnOnce(&mut dyn Write) -> Result<()>) -> Result<()> {
     let source = (input != "-").then_some(Path::new(input));
-    if source == Some(output) { return Err(invalid(format!("input and output are both {input}"))); }
+    if let Some(source) = source && output != Path::new("-") && same_file(source, output) { return Err(invalid(format!("input and output are both {input}"))); }
     if write_output(output, source, args, quiet, write)? && remove_input && let Some(source) = source { fs::remove_file(source)?; }
     Ok(())
 }
@@ -507,7 +533,7 @@ fn convert(input: &str, output: &Path, args: &WriteArgs, remove_input: bool, qui
 /// Write to stdout for `-`, or else to a file that appears only when it's complete, with the permissions and modification time of `source`. Returns false if it skipped an existing file.
 fn write_output(path: &Path, source: Option<&Path>, args: &WriteArgs, quiet: bool, write: impl FnOnce(&mut dyn Write) -> Result<()>) -> Result<bool> {
     if path == Path::new("-") { write(&mut io::stdout().lock())?; return Ok(true); }
-    if path.exists() {
+    if fs::symlink_metadata(path).is_ok() {
         if args.skip_existing { if !quiet { eprintln!("fbz: skipping existing {}", path.display()); } return Ok(false); }
         if !args.force {
             return Err(io::Error::new(ErrorKind::AlreadyExists, format!("{} already exists (use --force)", path.display())).into());
@@ -515,10 +541,11 @@ fn write_output(path: &Path, source: Option<&Path>, args: &WriteArgs, quiet: boo
     }
     let parent = path.parent().filter(|parent| !parent.as_os_str().is_empty()).unwrap_or(Path::new("."));
     let mut temporary = tempfile::Builder::new().make_in(parent, |path| File::create_new(path))?;
+    let like = fs::metadata(source.unwrap_or(path)).ok().filter(fs::Metadata::is_file);
     // Permissions come before the data, so that nobody else can read a private file's output.
-    if let Ok(like) = fs::metadata(source.unwrap_or(path)) { temporary.as_file().set_permissions(like.permissions())?; }
+    if let Some(like) = &like { temporary.as_file().set_permissions(like.permissions())?; }
     write(&mut temporary)?;
-    if let Some(source) = source { temporary.as_file().set_modified(fs::metadata(source)?.modified()?)?; }
+    if source.is_some() && let Some(like) = like { temporary.as_file().set_modified(like.modified()?)?; }
     if args.force { temporary.persist(path) } else { temporary.persist_noclobber(path) }.map_err(|error| error.error)?;
     Ok(true)
 }

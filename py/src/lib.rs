@@ -36,16 +36,6 @@ impl Input {
     fn open(self) -> io::Result<Source> { match self { Self::Bytes(data) => Ok(Source::from_shared(data)), Self::Path(path) => Source::open(path) } }
 }
 
-#[pyfunction(name = "_scan")]
-#[allow(clippy::type_complexity)]
-fn py_scan(data: &[u8]) -> PyResult<(Vec<(u64, u8)>, Vec<(u64, u32, bool, u32)>, Vec<(u64, u32)>)> {
-    let result = fbz::scan(data).map_err(|err| PyValueError::new_err(err.to_string()))?;
-    let streams = result.streams.into_iter().map(|stream| (stream.byte_offset, stream.block_size_100k)).collect();
-    let blocks = result.blocks.into_iter().map(|block| (block.bit_offset, block.expected_crc, block.randomized, block.orig_ptr)).collect();
-    let stream_ends = result.stream_ends.into_iter().map(|end| (end.bit_offset, end.expected_stream_crc)).collect();
-    Ok((streams, blocks, stream_ends))
-}
-
 /// Compute the bzip2 CRC-32 checksum for `data`.
 #[pyfunction(name = "bz2_crc32")]
 fn py_bz2_crc32(data: &[u8]) -> u32 { fbz::bz2_crc32(data) }
@@ -164,7 +154,6 @@ impl PyIndexedReader {
 
 #[pymodule(gil_used = true)]
 fn _core(m: &Bound<'_, PyModule>) -> PyResult<()> {
-    m.add_function(wrap_pyfunction!(py_scan, m)?)?;
     m.add_function(wrap_pyfunction!(py_bz2_crc32, m)?)?;
     m.add_function(wrap_pyfunction!(py_decompress, m)?)?;
     m.add_function(wrap_pyfunction!(py_compress, m)?)?;

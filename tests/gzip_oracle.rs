@@ -44,7 +44,7 @@ fn compress(input: &[u8]) -> Vec<u8> {
 fn gzip_public_api_matches_oracle() {
     let plain = patterned(250_000);
     let encoded = compress(&plain);
-    assert_eq!(gzip::decompress(&encoded).unwrap(), oracle_decompress(&encoded));
+    assert_eq!(gzip::decompress(&encoded, DecodeOptions::default()).unwrap(), oracle_decompress(&encoded));
 }
 
 #[test]
@@ -54,7 +54,7 @@ fn large_stored_gzip_matches_oracle() {
     let encoded = compress(&plain);
     assert!(encoded.len() >= 16 * 1024 * 1024);
     let options = DecodeOptions { threads: 4, memory_limit: 256 * 1024 * 1024, ..DecodeOptions::default() };
-    assert_eq!(gzip::decompress_with_options(&encoded, options).unwrap(), oracle_decompress(&encoded));
+    assert_eq!(gzip::decompress(&encoded, options).unwrap(), oracle_decompress(&encoded));
 }
 
 #[test]
@@ -72,7 +72,7 @@ fn parallel_dynamic_gzip_matches_oracle() {
     assert!(encoded.len() >= 32 * 1024 * 1024);
     let options = DecodeOptions { threads: 4, memory_limit: 256 * 1024 * 1024, ..DecodeOptions::default() };
     let mut decoded = Vec::new();
-    let report = gzip::decompress_to_writer_with_options(&encoded, &mut decoded, options).unwrap();
+    let report = gzip::decompress_to_writer(&encoded, &mut decoded, options).unwrap();
     assert!(report.speculative_chunks > 0);
     assert!(report.fallback_chunks > 0);
     assert_eq!(report.members.len(), 2);
@@ -82,9 +82,11 @@ fn parallel_dynamic_gzip_matches_oracle() {
 #[cfg(not(debug_assertions))]
 fn assert_performance(plain: &[u8], limit: f64) {
     let encoded = compress(plain);
-    assert_eq!(gzip::decompress(&encoded).unwrap(), oracle_decompress(&encoded));
+    assert_eq!(gzip::decompress(&encoded, DecodeOptions::default()).unwrap(), oracle_decompress(&encoded));
     let repeats = 2;
-    let fbz_time = benchmark::elapsed(repeats, || { std::hint::black_box(gzip::decompress(&encoded).unwrap()); });
+    let fbz_time = benchmark::elapsed(repeats, || {
+        std::hint::black_box(gzip::decompress(&encoded, DecodeOptions::default()).unwrap());
+    });
     let oracle_time = benchmark::elapsed(repeats, || { std::hint::black_box(oracle_decompress(&encoded)); });
     assert!(fbz_time.as_secs_f64() <= oracle_time.as_secs_f64() * limit, "fbz gzip {fbz_time:?} exceeded {limit}x oracle {oracle_time:?}");
 }
@@ -122,9 +124,7 @@ fn raw_deflate_reuses_serial_and_parallel_decoder() {
     for threads in [1, 4] {
         let mut output = Vec::new();
         let mut sink = WriterSink::new(&mut output);
-        let report =
-            deflate::decompress_to_sink_with_options_and_progress(&compressed, &mut sink, DecodeOptions { threads, ..DecodeOptions::default() }, |_| {})
-                .unwrap();
+        let report = deflate::decompress_to_sink_with_progress(&compressed, &mut sink, DecodeOptions { threads, ..DecodeOptions::default() }, |_| {}).unwrap();
         assert_eq!(output, plain);
         assert_eq!(report.decoded_len, plain.len() as u64);
         assert_eq!(report.crc, gzip::crc32(&plain));
@@ -134,8 +134,7 @@ fn raw_deflate_reuses_serial_and_parallel_decoder() {
         let compressed = compress_raw(&plain);
         let mut output = Vec::new();
         let mut sink = WriterSink::new(&mut output);
-        deflate::decompress_to_sink_with_options_and_progress(&compressed, &mut sink, DecodeOptions { threads: 1, ..DecodeOptions::default() }, |_| {})
-            .unwrap();
+        deflate::decompress_to_sink_with_progress(&compressed, &mut sink, DecodeOptions { threads: 1, ..DecodeOptions::default() }, |_| {}).unwrap();
         assert_eq!(output, plain);
     }
 }
@@ -147,7 +146,7 @@ fn decodes_stored_fixed_dynamic_concatenated_headers_and_varied_levels() {
         [(b"stored bytes".repeat(2_000), Compression::none()), (b"fixed huffman".to_vec(), Compression::fast()), (patterned(350_000), Compression::best())] {
             let compressed = compress_level(&plain, level);
             let mut output = Vec::new();
-            let report = gzip::decompress_to_writer(&compressed, &mut output).unwrap();
+            let report = gzip::decompress_to_writer(&compressed, &mut output, DecodeOptions::default()).unwrap();
             assert_eq!(output, plain);
             kinds.extend(report.blocks.into_iter().map(|block| block.kind));
         }
@@ -161,8 +160,7 @@ fn decodes_stored_fixed_dynamic_concatenated_headers_and_varied_levels() {
     expected.extend_from_slice(&second);
     let mut output = Vec::new();
     let mut reports = Vec::new();
-    let report =
-        gzip::decompress_to_writer_with_options_and_progress(&concat, &mut output, DecodeOptions::default(), |progress| reports.push(progress)).unwrap();
+    let report = gzip::decompress_to_writer_with_progress(&concat, &mut output, DecodeOptions::default(), |progress| reports.push(progress)).unwrap();
     assert_eq!(output, expected);
     assert_eq!(report.members.len(), 2);
     assert_eq!(reports.last(), Some(&DecodeProgress { compressed_bytes: concat.len() as u64, decoded_bytes: expected.len() as u64 }));
@@ -181,7 +179,7 @@ fn decodes_stored_fixed_dynamic_concatenated_headers_and_varied_levels() {
     with_hdr.extend_from_slice(&header_crc.to_le_bytes());
     with_hdr.extend_from_slice(&base[10..]);
     let mut output = Vec::new();
-    let report = gzip::decompress_to_writer(&with_hdr, &mut output).unwrap();
+    let report = gzip::decompress_to_writer(&with_hdr, &mut output, DecodeOptions::default()).unwrap();
     assert_eq!(output, plain);
     assert_eq!(report.members[0].mtime, 123456);
     assert_eq!(report.members[0].name.as_deref(), Some(b"name.txt".as_slice()));
@@ -197,7 +195,7 @@ fn decodes_stored_fixed_dynamic_concatenated_headers_and_varied_levels() {
     }
     for plain in [Vec::new(), vec![0], vec![0; 32_769], b"abc".repeat(20_000), patterned(70_000), random] {
         for level in [Compression::none(), Compression::fast(), Compression::new(6), Compression::best()] {
-            assert_eq!(gzip::decompress(&compress_level(&plain, level)).unwrap(), plain);
+            assert_eq!(gzip::decompress(&compress_level(&plain, level), DecodeOptions::default()).unwrap(), plain);
         }
     }
 }
@@ -207,27 +205,27 @@ fn rejects_corrupt_and_malformed_gzip_without_panicking() {
     let compressed = compress_level(&patterned(20_000), Compression::best());
     let mut reserved = compressed.clone();
     reserved[3] |= 0x20;
-    assert!(matches!(gzip::decompress(&reserved), Err(Error::InvalidGzip(_))));
+    assert!(matches!(gzip::decompress(&reserved, DecodeOptions::default()), Err(Error::InvalidGzip(_))));
 
     let mut payload = compressed.clone();
     payload[12] ^= 1;
-    assert!(gzip::decompress(&payload).is_err());
+    assert!(gzip::decompress(&payload, DecodeOptions::default()).is_err());
 
     let mut crc = compressed.clone();
     let crc_byte = crc.len() - 8;
     crc[crc_byte] ^= 1;
-    assert!(matches!(gzip::decompress(&crc), Err(Error::InvalidGzip(message)) if message.contains("CRC32 mismatch")));
+    assert!(matches!(gzip::decompress(&crc, DecodeOptions::default()), Err(Error::InvalidGzip(message)) if message.contains("CRC32 mismatch")));
 
     let mut size = compressed;
     let size_byte = size.len() - 4;
     size[size_byte] ^= 1;
-    assert!(matches!(gzip::decompress(&size), Err(Error::InvalidGzip(message)) if message.contains("ISIZE mismatch")));
+    assert!(matches!(gzip::decompress(&size, DecodeOptions::default()), Err(Error::InvalidGzip(message)) if message.contains("ISIZE mismatch")));
 
     let valid = compress_level(&patterned(4_000), Compression::best());
-    for end in 0..valid.len() { assert!(gzip::decompress(&valid[..end]).is_err()); }
+    for end in 0..valid.len() { assert!(gzip::decompress(&valid[..end], DecodeOptions::default()).is_err()); }
     for byte in 0..valid.len().min(64) {
         let mut damaged = valid.clone();
         damaged[byte] ^= 0x5a;
-        let _ = gzip::decompress(&damaged);
+        let _ = gzip::decompress(&damaged, DecodeOptions::default());
     }
 }
