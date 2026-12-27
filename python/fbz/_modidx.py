@@ -26,12 +26,7 @@ d = { 'settings': { 'branch': 'main',
                      'fbz.IndexedBzip2File.size': ('api/fbz.html#indexedbzip2file.size', 'python/fbz/__init__.py'),
                      'fbz.IndexedBzip2File.index_bytes': ('api/fbz.html#indexedbzip2file.index_bytes', 'python/fbz/__init__.py'),
                      'fbz.IndexedBzip2File.close': ('api/fbz.html#indexedbzip2file.close', 'python/fbz/__init__.py'),
-                     'fbz.scan': ('api/fbz.html#scan', 'python/fbz/__init__.py'),
                      'fbz.BadCompressedFile': ('api/fbz.html#badcompressedfile', 'python/fbz/__init__.py'),
-                     'fbz.bz2_crc32': ('api/fbz.html#bz2_crc32', 'python/fbz/__init__.py'),
-                     'fbz.StreamHeaderCandidate': ('api/fbz.html#streamheadercandidate', 'python/fbz/__init__.py'),
-                     'fbz.BlockCandidate': ('api/fbz.html#blockcandidate', 'python/fbz/__init__.py'),
-                     'fbz.EndCandidate': ('api/fbz.html#endcandidate', 'python/fbz/__init__.py'),
-                     'fbz.ScanResult': ('api/fbz.html#scanresult', 'python/fbz/__init__.py')}}}
+                     'fbz.bz2_crc32': ('api/fbz.html#bz2_crc32', 'python/fbz/__init__.py')}}}
 
 docs = {'API': ['fbz']}

@@ -95,9 +95,7 @@ impl<W: Write> Write for Encoder<W> {
     fn flush(&mut self) -> io::Result<()> { self.inner.flush() }
 }
 
-pub fn compress(data: &[u8]) -> Result<Vec<u8>> { compress_with_options(data, EncodeOptions::default()) }
-
-pub fn compress_with_options(data: &[u8], options: EncodeOptions) -> Result<Vec<u8>> {
+pub fn compress(data: &[u8], options: EncodeOptions) -> Result<Vec<u8>> {
     let mut output = Vec::new();
     compress_to_writer(&mut io::Cursor::new(data), &mut output, options)?;
     Ok(output)
@@ -113,32 +111,25 @@ pub fn compress_to_writer(input: &mut impl io::Read, output: &mut impl Write, op
 #[derive(Clone, Debug)]
 struct Header { deflate_start: usize, mtime: u32, extra_flags: u8, operating_system: u8, name: Option<Vec<u8>>, comment: Option<Vec<u8>> }
 
-pub fn decompress(data: &[u8]) -> Result<Vec<u8>> { decompress_with_options(data, DecodeOptions::default()) }
-
-pub fn decompress_with_options(data: &[u8], options: DecodeOptions) -> Result<Vec<u8>> {
+pub fn decompress(data: &[u8], options: DecodeOptions) -> Result<Vec<u8>> {
     let mut output = Vec::new();
     if data.len() >= OUTPUT_CHUNK { output.reserve_exact(data.len()); }
-    decompress_to_writer_with_options(data, &mut output, options)?;
+    decompress_to_writer(data, &mut output, options)?;
     Ok(output)
 }
 
-pub fn decompress_to_writer(data: &[u8], output: &mut impl Write) -> Result<Report> {
-    decompress_to_writer_with_options(data, output, DecodeOptions::default())
+pub fn decompress_to_writer(data: &[u8], output: &mut impl Write, options: DecodeOptions) -> Result<Report> {
+    decompress_to_writer_with_progress(data, output, options, |_| {})
 }
 
-pub fn decompress_to_writer_with_options(data: &[u8], output: &mut impl Write, options: DecodeOptions) -> Result<Report> {
-    decompress_to_writer_with_options_and_progress(data, output, options, |_| {})
-}
-
-pub fn decompress_to_writer_with_options_and_progress(
+pub fn decompress_to_writer_with_progress(
     data: &[u8], output: &mut impl Write, options: DecodeOptions, progress: impl FnMut(DecodeProgress)) -> Result<Report> {
     let mut output = WriterSink::new(output);
-    decompress_to_sink_with_options_and_progress(data, &mut output, options, progress)
+    decompress_to_sink_with_progress(data, &mut output, options, progress)
 }
 
 /// Decode into an output that can take ownership of completed chunks.
-#[doc(hidden)]
-pub fn decompress_to_sink_with_options_and_progress(
+pub(crate) fn decompress_to_sink_with_progress(
     data: &[u8], output: &mut impl OutputSink, options: DecodeOptions, mut progress: impl FnMut(DecodeProgress)) -> Result<Report> {
     let options = options.validate()?;
     let mut members = Vec::new();
@@ -182,8 +173,7 @@ pub fn decompress_to_sink_with_options_and_progress(
 }
 
 /// Decode one raw DEFLATE stream into an output that can take ownership of completed chunks.
-#[doc(hidden)]
-pub(crate) fn decompress_deflate_to_sink_with_options_and_progress(
+pub(crate) fn decompress_deflate_to_sink_with_progress(
     data: &[u8], output: &mut impl OutputSink, options: DecodeOptions, mut progress: impl FnMut(DecodeProgress)) -> Result<DeflateReport> {
     let options = options.validate()?;
     let stream = DeflateStream { start_byte: 0, end_byte: data.len(), member: 0, decoded_base: 0 };

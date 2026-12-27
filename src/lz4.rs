@@ -238,30 +238,23 @@ fn update_history(history: &mut Vec<u8>, bytes: &[u8]) {
     history.extend_from_slice(bytes);
 }
 
-pub fn decompress(data: &[u8]) -> Result<Vec<u8>> { decompress_with_options(data, DecodeOptions::default()) }
-
-pub fn decompress_with_options(data: &[u8], options: DecodeOptions) -> Result<Vec<u8>> {
+pub fn decompress(data: &[u8], options: DecodeOptions) -> Result<Vec<u8>> {
     let mut output = Vec::new();
-    decompress_to_writer_with_options(data, &mut output, options)?;
+    decompress_to_writer(data, &mut output, options)?;
     Ok(output)
 }
 
-pub fn decompress_to_writer(data: &[u8], output: &mut impl Write) -> Result<Report> {
-    decompress_to_writer_with_options(data, output, DecodeOptions::default())
+pub fn decompress_to_writer(data: &[u8], output: &mut impl Write, options: DecodeOptions) -> Result<Report> {
+    decompress_to_writer_with_progress(data, output, options, |_| {})
 }
 
-pub fn decompress_to_writer_with_options(data: &[u8], output: &mut impl Write, options: DecodeOptions) -> Result<Report> {
-    decompress_to_writer_with_options_and_progress(data, output, options, |_| {})
-}
-
-pub fn decompress_to_writer_with_options_and_progress(
+pub fn decompress_to_writer_with_progress(
     data: &[u8], output: &mut impl Write, options: DecodeOptions, progress: impl FnMut(DecodeProgress)) -> Result<Report> {
     let mut output = WriterSink::new(output);
-    decompress_to_sink_with_options_and_progress(data, &mut output, options, progress)
+    decompress_to_sink_with_progress(data, &mut output, options, progress)
 }
 
-#[doc(hidden)]
-pub fn decompress_to_sink_with_options_and_progress<S: OutputSink, P: FnMut(DecodeProgress)>(
+pub(crate) fn decompress_to_sink_with_progress<S: OutputSink, P: FnMut(DecodeProgress)>(
     data: &[u8], output: &mut S, options: DecodeOptions, progress: P) -> Result<Report> {
     let options = options.validate()?;
     let mut frames = Vec::new();

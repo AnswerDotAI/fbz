@@ -13,7 +13,7 @@ src/decode.rs         bzip2 stream chain, serial or with parallel candidate bloc
 src/decoder.rs        bzip2 block decoding and validation with 12-bit Huffman fast tables
 src/bz2_encode/       block-parallel BWT/MTF/Huffman bzip2 encoder
 src/encode.rs         unified stream compression API and progress adapter
-src/format.rs         cheap structural scan for header and marker candidates
+src/format.rs         internal parallel bzip2 block-marker scanner
 src/gzip.rs           gzip framing, LSB-first DEFLATE implementation, CRC32, and reports
 src/deflate.rs        format-neutral raw-DEFLATE API shared by gzip and ZIP
 src/deflate_encode.rs segmented raw-DEFLATE and gzip encoder machinery
@@ -40,7 +40,7 @@ tests/corpus/         selected upstream conformance and corruption fixtures
 tests/                Rust CLI/corpus and Python API integration tests
 ```
 
-The current bzip2 scanner deliberately does not treat 48-bit marker matches or later `BZh` headers as validated structure. Full decoding must establish the exact block chain and validate every block CRC plus the combined stream CRC before marker candidates can become trusted index entries. Python integration tests use standard-library `bz2`/libbz2 as an independent fixture generator.
+The internal bzip2 block-marker scanner deliberately does not treat 48-bit marker matches as validated structure. Full decoding must establish the exact block chain and validate every block CRC plus the combined stream CRC before marker candidates can become trusted index entries. Python integration tests use standard-library `bz2`/libbz2 as an independent fixture generator.
 
 The gzip decoder is an in-repo RFC 1952/RFC 1951 implementation rather than a wrapper around a production codec. It parses optional headers and concatenated members, decodes stored/fixed/dynamic blocks, maintains the 32 KiB LZ77 history, and validates FHCRC, CRC32, and ISIZE. For large inputs, independently discovered dynamic-block boundaries seed unknown history with compact markers. Primary jobs compute the CRC of each known clean suffix before ordered resolution. Resolution workers resolve the marker prefix, hash that prefix, and combine the two CRCs without rescanning the clean bytes. A marker-free history switches the same decoder to byte output. Reports retain member boundaries, DEFLATE block ranges, and accepted/fallback chunk counts. `crc32fast` is the sole production helper; `flate2` is dev-only.
 

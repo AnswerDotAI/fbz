@@ -15,8 +15,8 @@ use std::io::{self, Read, Write};
 use bitwriter::BitWriter;
 
 use crate::{
-    BLOCK_MAGIC, END_MAGIC, EncodeOptions, Error, Result, combine_stream_crc, crc::Bz2Crc, decoder::GROUP_SIZE, huffman::canonical_codes,
-    pipeline::StreamingOrdered,
+    EncodeOptions, Error, Result, combine_stream_crc, crc::Bz2Crc, decoder::GROUP_SIZE, format::{BLOCK_MAGIC, END_MAGIC}, huffman::canonical_codes,
+    pipeline::StreamingOrdered
 };
 
 const AUTO_WORKERS: usize = 12;
@@ -62,8 +62,8 @@ fn encode_block(job: BlockJob) -> EncodedBlock {
 fn reservation(block_limit: usize) -> usize { block_limit.saturating_mul(32) }
 
 pub struct Encoder<W: Write> {
-    output: Option<W>, bits: BitWriter, pipeline: StreamingOrdered<EncodedBlock>, block_limit: usize, reservation: usize, block: Vec<u8>, block_crc: Bz2Crc,
-    block_input_len: usize, runs: Splitter, combined_crc: u32, input_len: u64, output_len: u64, blocks: u64
+    output: W, bits: BitWriter, pipeline: StreamingOrdered<EncodedBlock>, block_limit: usize, block: Vec<u8>, block_crc: Bz2Crc, block_input_len: usize,
+    runs: Splitter, combined_crc: u32, input_len: u64, output_len: u64, blocks: u64
 }
 
 impl<W: Write> Encoder<W> {
@@ -79,11 +79,9 @@ impl<W: Write> Encoder<W> {
         }
         let requested = options.resolved_threads();
         let requested = if options.threads == 0 { requested.min(AUTO_WORKERS) } else { requested };
-        let workers = requested.min((options.memory_limit / reservation).max(1));
-        let mut encoder = Self { output: Some(output), bits: BitWriter::new(),
-            pipeline: StreamingOrdered::new(workers, options.memory_limit, "fbz-bzip2-encode")?, block_limit, reservation,
-            block: Vec::with_capacity(block_limit), block_crc: Bz2Crc::new(), block_input_len: 0, runs: Splitter::new(), combined_crc: 0, input_len: 0,
-            output_len: 0, blocks: 0 };
+        let mut encoder = Self { output, bits: BitWriter::new(),
+            pipeline: StreamingOrdered::new(requested, options.memory_limit, reservation, "fbz-bzip2-encode")?, block_limit, block: Vec::new(),
+            block_crc: Bz2Crc::new(), block_input_len: 0, runs: Splitter::new(), combined_crc: 0, input_len: 0, output_len: 0, blocks: 0 };
         for byte in [b'B', b'Z', b'h', b'0' + level] { encoder.bits.write_u8(byte); }
         encoder.drain_bits()?;
         Ok(encoder)
@@ -91,7 +89,7 @@ impl<W: Write> Encoder<W> {
 
     fn drain_bits(&mut self) -> Result<()> {
         let bytes = self.bits.drain();
-        self.output.as_mut().unwrap().write_all(&bytes)?;
+        self.output.write_all(&bytes)?;
         self.output_len += bytes.len() as u64;
         Ok(())
     }
@@ -108,15 +106,16 @@ impl<W: Write> Encoder<W> {
 
     fn submit_block(&mut self) -> Result<()> {
         if self.block.is_empty() { return Ok(()); }
-        while !self.pipeline.can_submit(self.reservation) { self.commit_next()?; }
-        let rle = mem::replace(&mut self.block, Vec::with_capacity(self.block_limit));
+        while !self.pipeline.can_submit() { self.commit_next()?; }
+        let rle = mem::take(&mut self.block);
         let crc = mem::replace(&mut self.block_crc, Bz2Crc::new()).finish();
         let input_len = mem::take(&mut self.block_input_len);
-        self.pipeline.submit(self.reservation, move || encode_block(BlockJob { rle, crc, input_len }))
+        self.pipeline.submit(move || encode_block(BlockJob { rle, crc, input_len }))
     }
 
     fn commit_group(&mut self, group: rle1::Group) -> Result<()> {
         if self.block.len() + group.encoded_len() > self.block_limit { self.submit_block()?; }
+        if self.block.is_empty() { self.block.reserve(self.block_limit); }
         group.write_into(&mut self.block);
         self.block_crc.push_repeat(group.byte, group.raw_len);
         self.block_input_len += group.raw_len;
@@ -131,9 +130,9 @@ impl<W: Write> Encoder<W> {
         self.bits.write_u32(self.combined_crc);
         self.bits.align_zero();
         self.drain_bits()?;
-        self.output.as_mut().unwrap().flush()?;
+        self.output.flush()?;
         let report = EncodeReport { input_len: self.input_len, output_len: self.output_len, blocks: self.blocks };
-        Ok((self.output.take().unwrap(), report))
+        Ok((self.output, report))
     }
 }
 
@@ -143,7 +142,7 @@ impl<W: Write> Write for Encoder<W> {
         Ok(bytes.len())
     }
 
-    fn flush(&mut self) -> io::Result<()> { self.drain_bits().map_err(Error::into_io)?; self.output.as_mut().unwrap().flush() }
+    fn flush(&mut self) -> io::Result<()> { self.drain_bits().map_err(Error::into_io)?; self.output.flush() }
 }
 
 pub fn compress(data: &[u8], options: EncodeOptions) -> Result<Vec<u8>> {

@@ -4,7 +4,7 @@ use fs::{File, Metadata};
 use std::path::Component;
 use std::{fs, io::{self, Write}, path::{Path, PathBuf}, time::UNIX_EPOCH};
 
-use crate::{EncodeOptions, Error, Result, deflate, pipeline::{Job, PipelineLimits, run_ordered, thread_pool}};
+use crate::{EncodeOptions, Error, Result, deflate, deflate_encode, pipeline::{Job, PipelineLimits, Workers, run_ordered}};
 
 const UTF8_NAME: u16 = 0x0800;
 const DATA_DESCRIPTOR: u16 = 0x0008;
@@ -151,7 +151,7 @@ fn prepare(entry: &Entry, level: u8) -> Result<(Record<'_>, Vec<u8>)> {
     let plain = match entry.kind { Kind::Directory => Vec::new(), Kind::Symlink => symlink_bytes(&entry.source)?, Kind::File => fs::read(&entry.source)? };
     let uncompressed = plain.len() as u64;
     let (method, crc, bytes) = if entry.kind == Kind::File {
-        let (encoded, report) = deflate::compress_bytes_serial(&plain, level)?;
+        let (encoded, report) = deflate_encode::compress_bytes_serial(&plain, level);
         if encoded.len() < plain.len() { (METHOD_DEFLATE, report.crc, encoded) } else { (METHOD_STORED, report.crc, plain) }
     } else { (METHOD_STORED, crc32fast::hash(&plain), plain) };
     let zip64 = may_need_zip64(uncompressed);
@@ -225,10 +225,10 @@ pub fn create_to_writer<W: Write + ?Sized>(inputs: &[PathInput], output: &mut W,
     if options.resolved_threads() == 1 || small.len() <= 1 {
         for entry in small { records.push(write_prepared(&mut output, prepare(entry, options.level_or(6))?)?); }
     } else {
-        let pool = thread_pool(options.resolved_threads(), "fbz-zip-encode")?;
         let jobs: Vec<_> = small.into_iter().enumerate().map(|(key, entry)| Job { key, reservation: small_reservation(entry), payload: entry }).collect();
+        let workers = options.resolved_threads().min(jobs.len());
         run_ordered(
-            &pool, &jobs, PipelineLimits { memory: options.memory_limit, active: options.resolved_threads() },
+            Workers::Count(workers), &jobs, PipelineLimits { memory: options.memory_limit, active: workers },
             |_: &mut (), entry| prepare(entry, options.level_or(6)), |result| result.as_ref().map_or(0, |(_, bytes)| bytes.capacity()), |results| {
                 for key in 0..jobs.len() { records.push(write_prepared(&mut output, results.take(key)??)?); }
                 Ok(())

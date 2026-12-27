@@ -3,7 +3,7 @@ mod support;
 
 use std::{io::Write, time::Instant};
 
-use fbz::{EncodeOptions, gzip};
+use fbz::{DecodeOptions, EncodeOptions, gzip};
 use flate2::{Compression, write::GzEncoder};
 use lz4_flex::frame::FrameEncoder as Lz4Encoder;
 
@@ -26,14 +26,14 @@ fn gzip_compression_comparison() {
     let options = EncodeOptions { threads: 0, memory_limit: 1024 * 1024 * 1024, level: Some(6) };
 
     let start = Instant::now();
-    let ours = gzip::compress_with_options(&input, options).unwrap();
+    let ours = gzip::compress(&input, options).unwrap();
     let ours_time = start.elapsed();
 
     let start = Instant::now();
     let oracle = flate2_gzip(&input);
     let oracle_time = start.elapsed();
 
-    assert_eq!(gzip::decompress(&ours).unwrap(), input);
+    assert_eq!(gzip::decompress(&ours, DecodeOptions::default()).unwrap(), input);
     eprintln!(
         "gzip compression: fbz {:.3?} {} bytes; flate2 {:.3?} {} bytes; speed {:.2}x, size {:.3}x", ours_time, ours.len(), oracle_time, oracle.len(),
         oracle_time.as_secs_f64() / ours_time.as_secs_f64(), ours.len() as f64 / oracle.len() as f64,
@@ -54,7 +54,7 @@ fn lz4_compression_comparison() {
     let oracle = lz4_flex(&input);
     let oracle_time = start.elapsed();
 
-    assert_eq!(fbz::lz4::decompress(&ours).unwrap(), input);
+    assert_eq!(fbz::lz4::decompress(&ours, DecodeOptions::default()).unwrap(), input);
     eprintln!(
         "LZ4 compression: fbz {:.3?} {} bytes; lz4_flex {:.3?} {} bytes; speed {:.2}x, size {:.3}x", ours_time, ours.len(), oracle_time, oracle.len(),
         oracle_time.as_secs_f64() / ours_time.as_secs_f64(), ours.len() as f64 / oracle.len() as f64,

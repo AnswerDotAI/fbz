@@ -1,5 +1,4 @@
 use fs::File;
-use io::ErrorKind;
 use std::sync::PoisonError;
 use std::{
     collections::HashMap, fs, io::{self, Cursor}, path::{Component, Path, PathBuf}, sync::{
@@ -115,40 +114,6 @@ fn validate_layout(entries: &[Entry]) -> Result<()> {
     Ok(())
 }
 
-struct ExpectedOutput<W> { inner: W, expected: u64, written: u64 }
-
-impl<W> ExpectedOutput<W> {
-    fn new(inner: W, expected: u64) -> Self { Self { inner, expected, written: 0 } }
-
-    fn check(&self, count: usize) -> io::Result<()> {
-        if self.written.saturating_add(count as u64) > self.expected {
-            return Err(io::Error::new(ErrorKind::InvalidData, format!("ZIP entry exceeds its declared {}-byte size", self.expected)));
-        }
-        Ok(())
-    }
-}
-
-impl<W: OutputSink> OutputSink for ExpectedOutput<W> {
-    fn write_borrowed(&mut self, bytes: &[u8]) -> io::Result<()> {
-        self.check(bytes.len())?;
-        self.inner.write_borrowed(bytes)?;
-        self.written += bytes.len() as u64;
-        Ok(())
-    }
-
-    fn write_owned_from(&mut self, bytes: Vec<u8>, start: usize) -> io::Result<()> {
-        let count = bytes.get(start..).ok_or_else(|| io::Error::new(ErrorKind::InvalidInput, "owned chunk start exceeds its length"))?.len();
-        self.check(count)?;
-        self.inner.write_owned_from(bytes, start)?;
-        self.written += count as u64;
-        Ok(())
-    }
-
-    fn flush(&mut self) -> io::Result<()> { self.inner.flush() }
-
-    fn is_cancelled(&self) -> bool { self.inner.is_cancelled() }
-}
-
 fn entry_error(entry: &Entry, error: Error) -> Error {
     let detail = match error { Error::InvalidGzip(message) | Error::InvalidZip(message) => message, other => other.to_string() };
     invalid(format!("entry {}: {detail}", entry.path.display()))
@@ -156,7 +121,7 @@ fn entry_error(entry: &Entry, error: Error) -> Error {
 
 fn decode_entry(data: &[u8], entry: &Entry, output: &mut impl OutputSink, options: DecodeOptions, progress: &mut dyn FnMut(DecodeProgress)) -> Result<()> {
     let compressed = &data[entry.data_start..entry.data_end];
-    let mut output = ExpectedOutput::new(output, entry.decoded_size);
+    let mut output = super::LimitedOutput::zip_entry(output, entry.decoded_size);
     let (decoded_size, crc) = if entry.method == CompressionMethod::STORE {
         if entry.compressed_size != entry.decoded_size {
             return Err(invalid(format!("stored entry {} has different compressed and decoded sizes", entry.path.display())));
@@ -165,8 +130,7 @@ fn decode_entry(data: &[u8], entry: &Entry, output: &mut impl OutputSink, option
         progress(DecodeProgress { compressed_bytes: entry.compressed_size, decoded_bytes: entry.decoded_size });
         (compressed.len() as u64, gzip::crc32(compressed))
     } else if entry.method == CompressionMethod::DEFLATE {
-        let report =
-            deflate::decompress_to_sink_with_options_and_progress(compressed, &mut output, options, progress).map_err(|error| entry_error(entry, error))?;
+        let report = deflate::decompress_to_sink_with_progress(compressed, &mut output, options, progress).map_err(|error| entry_error(entry, error))?;
         (report.decoded_len, report.crc)
     } else {
         return Err(invalid(format!("entry {} uses unsupported compression method {}", entry.path.display(), entry.compression_method)));

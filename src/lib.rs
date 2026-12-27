@@ -33,10 +33,9 @@ pub use decode::{build_index, build_index_with_progress, decode_layout_with_prog
 pub use decoder::{MAX_DECODED_BLOCK, MAX_ENCODED_BLOCK, decode_block};
 pub use encode::{EncodeFormat, EncodeOptions, EncodeProgress, EncodeReport, Encoder, compress, compress_to_writer, compress_to_writer_with_progress};
 pub use error::{DecodeError, Error, Result};
-pub use format::{BLOCK_MAGIC, BlockCandidate, END_MAGIC, EndCandidate, ScanResult, StreamHeaderCandidate, scan};
 #[cfg(feature = "index")] pub use index::{BlockIndex, Index, StreamIndex};
 #[cfg(feature = "index")] pub use indexed::{DEFAULT_CACHE_LIMIT, IndexedReader};
-pub use output::{OutputSink, PipeReader, PipeWriter, WriterSink, output_pipe};
+#[doc(hidden)] pub use output::{OutputSink, PipeReader, PipeWriter, WriterSink, output_pipe};
 pub use reader::Reader;
 pub use source::Source;
 pub use stream::{DecodeFormat, Format, decode_stream_to_sink_with_progress, decompress, decompress_to_writer, decompress_to_writer_with_progress};

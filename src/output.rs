@@ -4,6 +4,7 @@ use std::{cmp, io::{self, Read, Write}, sync::{Arc, atomic::{AtomicBool, Orderin
 /// Receives decoded bytes and can take ownership of decoder chunks.
 ///
 /// Implementations that cannot use ownership only need to implement `write_borrowed`. The default `write_owned_from` forwards the suffix.
+#[doc(hidden)]
 pub trait OutputSink {
     fn write_borrowed(&mut self, bytes: &[u8]) -> io::Result<()>;
 
@@ -29,6 +30,7 @@ impl<S: OutputSink + ?Sized> OutputSink for &mut S {
 }
 
 /// Adapts any `std::io::Write` destination to an `OutputSink`.
+#[doc(hidden)]
 pub struct WriterSink<W> { writer: W }
 
 impl<W> WriterSink<W> { pub fn new(writer: W) -> Self { Self { writer } } }

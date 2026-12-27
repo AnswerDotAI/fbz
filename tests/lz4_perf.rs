@@ -91,7 +91,7 @@ fn frame(contents: &[u8], block_size: BlockSize) -> Vec<u8> {
 fn timed_decode(encoded: &[u8], threads: usize) -> (std::time::Duration, lz4::Report) {
     let mut output = Vec::new();
     let start = Instant::now();
-    let report = lz4::decompress_to_writer_with_options(encoded, &mut output, DecodeOptions { threads, ..DecodeOptions::default() }).unwrap();
+    let report = lz4::decompress_to_writer(encoded, &mut output, DecodeOptions { threads, ..DecodeOptions::default() }).unwrap();
     let elapsed = start.elapsed();
     black_box(output);
     (elapsed, report)

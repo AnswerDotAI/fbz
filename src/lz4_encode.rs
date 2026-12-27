@@ -124,33 +124,31 @@ fn selected_block_size(memory_limit: usize) -> Result<usize> {
 fn descriptor_code(block_size: usize) -> u8 { match block_size { 64_000..=65_536 => 4, 65_537..=262_144 => 5, 262_145..=1_048_576 => 6, _ => 7 } }
 
 pub struct Encoder<W: Write> {
-    output: Option<W>, pipeline: StreamingOrdered<Block>, options: EncodeOptions, buffer: Vec<u8>, block_size: usize, reservation: usize,
-    content_hash: XxHash32, input_len: u64, output_len: u64, blocks: u64
+    output: W, pipeline: StreamingOrdered<Block>, level: u8, buffer: Vec<u8>, block_size: usize, content_hash: XxHash32, input_len: u64, output_len: u64,
+    blocks: u64
 }
 
 impl<W: Write> Encoder<W> {
     pub fn new(mut output: W, options: EncodeOptions) -> Result<Self> {
         let options = options.validate()?;
-        let options = EncodeOptions { level: Some(options.level_or(1)), ..options };
+        let level = options.level_or(1);
         let block_size = selected_block_size(options.memory_limit)?;
         let reservation = reservation(block_size);
-        let workers = options.resolved_threads().min((options.memory_limit / reservation).max(1));
         let flg = 0x64_u8;
         let bd = descriptor_code(block_size) << 4;
         let checksum = (xxhash32(&[flg, bd]) >> 8) as u8;
         output.write_all(&FRAME_MAGIC.to_le_bytes())?;
         output.write_all(&[flg, bd, checksum])?;
-        Ok(Self { output: Some(output), pipeline: StreamingOrdered::new(workers, options.memory_limit, "fbz-lz4-encode")?, options,
-            buffer: Vec::with_capacity(block_size), block_size, reservation, content_hash: XxHash32::with_seed(0), input_len: 0, output_len: 7, blocks: 0 })
+        Ok(Self { output, pipeline: StreamingOrdered::new(options.resolved_threads(), options.memory_limit, reservation, "fbz-lz4-encode")?, level,
+            buffer: Vec::new(), block_size, content_hash: XxHash32::with_seed(0), input_len: 0, output_len: 7, blocks: 0 })
     }
 
     fn commit_next(&mut self) -> Result<()> {
         let block = self.pipeline.take_next()?;
         let mut size = block.bytes.len() as u32;
         if block.stored { size |= 1 << 31; }
-        let output = self.output.as_mut().unwrap();
-        output.write_all(&size.to_le_bytes())?;
-        output.write_all(&block.bytes)?;
+        self.output.write_all(&size.to_le_bytes())?;
+        self.output.write_all(&block.bytes)?;
         self.input_len += block.input_len as u64;
         self.output_len += 4 + block.bytes.len() as u64;
         self.blocks += 1;
@@ -159,10 +157,10 @@ impl<W: Write> Encoder<W> {
 
     fn submit_buffer(&mut self) -> Result<()> {
         if self.buffer.is_empty() { return Ok(()); }
-        while !self.pipeline.can_submit(self.reservation) { self.commit_next()?; }
-        let input = mem::replace(&mut self.buffer, Vec::with_capacity(self.block_size));
-        let level = self.options.level.unwrap();
-        self.pipeline.submit(self.reservation, move || encode_block(input, level))
+        while !self.pipeline.can_submit() { self.commit_next()?; }
+        let input = mem::take(&mut self.buffer);
+        let level = self.level;
+        self.pipeline.submit(move || encode_block(input, level))
     }
 
     fn flush_blocks(&mut self) -> Result<()> {
@@ -173,13 +171,12 @@ impl<W: Write> Encoder<W> {
 
     pub fn finish(mut self) -> Result<(W, EncodeReport)> {
         self.flush_blocks()?;
-        let output = self.output.as_mut().unwrap();
-        output.write_all(&0_u32.to_le_bytes())?;
-        output.write_all(&(self.content_hash.finish() as u32).to_le_bytes())?;
-        output.flush()?;
+        self.output.write_all(&0_u32.to_le_bytes())?;
+        self.output.write_all(&(self.content_hash.finish() as u32).to_le_bytes())?;
+        self.output.flush()?;
         self.output_len += 8;
         let report = EncodeReport { input_len: self.input_len, output_len: self.output_len, blocks: self.blocks };
-        Ok((self.output.take().unwrap(), report))
+        Ok((self.output, report))
     }
 }
 
@@ -188,6 +185,7 @@ impl<W: Write> Write for Encoder<W> {
         let total = bytes.len();
         self.content_hash.write(bytes);
         while !bytes.is_empty() {
+            if self.buffer.is_empty() { self.buffer.reserve(self.block_size); }
             let take = bytes.len().min(self.block_size - self.buffer.len());
             self.buffer.extend_from_slice(&bytes[..take]);
             bytes = &bytes[take..];
@@ -196,7 +194,7 @@ impl<W: Write> Write for Encoder<W> {
         Ok(total)
     }
 
-    fn flush(&mut self) -> io::Result<()> { self.flush_blocks().map_err(Error::into_io)?; self.output.as_mut().unwrap().flush() }
+    fn flush(&mut self) -> io::Result<()> { self.flush_blocks().map_err(Error::into_io)?; self.output.flush() }
 }
 
 pub fn compress(data: &[u8], options: EncodeOptions) -> Result<Vec<u8>> {

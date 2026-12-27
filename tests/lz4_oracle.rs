@@ -27,7 +27,7 @@ fn pseudorandom(length: u32) -> Vec<u8> {
 }
 
 fn assert_matches(data: &[u8], encoded: &[u8], options: DecodeOptions) {
-    assert_eq!(lz4::decompress_with_options(encoded, options).unwrap(), data);
+    assert_eq!(lz4::decompress(encoded, options).unwrap(), data);
     assert_eq!(oracle_decode(encoded), data);
 }
 
@@ -83,7 +83,7 @@ fn handles_concatenated_skippable_corruption_and_block_overflow() {
     encoded.extend_from_slice(b"xyz");
     encoded.extend_from_slice(&second);
     let mut output = Vec::new();
-    let report = lz4::decompress_to_writer_with_options(&encoded, &mut output, DecodeOptions { threads: 4, ..DecodeOptions::default() }).unwrap();
+    let report = lz4::decompress_to_writer(&encoded, &mut output, DecodeOptions { threads: 4, ..DecodeOptions::default() }).unwrap();
     assert_eq!(output, b"firstsecond");
     assert_eq!(report.frames.len(), 2);
     assert_eq!(report.decoded_len, 11);
@@ -92,7 +92,7 @@ fn handles_concatenated_skippable_corruption_and_block_overflow() {
     let mut corrupt = encode(&data, BlockSize::Max64KB, BlockMode::Independent, true, true, true);
     let middle = corrupt.len() / 2;
     corrupt[middle] ^= 1;
-    assert!(matches!(lz4::decompress(&corrupt), Err(Error::InvalidLz4(_))));
+    assert!(matches!(lz4::decompress(&corrupt, DecodeOptions::default()), Err(Error::InvalidLz4(_))));
     assert!(matches!(lz4::decompress_block(&[0x1f, 1, 0, 255, 255, 255, 255], &[], 32), Err(Error::InvalidLz4(_))));
 }
 

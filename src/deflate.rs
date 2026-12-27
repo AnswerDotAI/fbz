@@ -18,15 +18,9 @@ pub fn compress_to_writer(input: &mut impl Read, output: &mut impl Write, option
     deflate_encode::compress_to_writer(input, output, options)
 }
 
-#[doc(hidden)]
-pub fn compress_bytes_serial(data: &[u8], level: u8) -> Result<(Vec<u8>, EncodeReport)> {
-    EncodeOptions { level: Some(level), ..EncodeOptions::default() }.validate()?;
-    Ok(deflate_encode::compress_bytes_serial(data, level))
-}
-
 /// Decode one raw DEFLATE stream into an output sink.
 #[doc(hidden)]
-pub fn decompress_to_sink_with_options_and_progress(
+pub fn decompress_to_sink_with_progress(
     data: &[u8], output: &mut impl OutputSink, options: DecodeOptions, progress: impl FnMut(DecodeProgress)) -> Result<Report> {
-    gzip::decompress_deflate_to_sink_with_options_and_progress(data, output, options, progress)
+    gzip::decompress_deflate_to_sink_with_progress(data, output, options, progress)
 }

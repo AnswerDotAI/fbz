@@ -1,12 +1,11 @@
-"""Parallel compression, streaming readers, seekable indexed bzip2, and structural scanning.
+"""Parallel compression, streaming readers, and seekable indexed bzip2.
 
-`fbz` exposes parallel compression, decompression, validation, and streaming reads for bzip2, gzip, and LZ4 streams, plus seekable block-indexed bzip2 access and structural scanning. All functions accept `threads=0` to choose a worker count automatically and `memory_limit` (default 1 GiB) to bound scheduled in-flight work.
+`fbz` exposes parallel compression, decompression, validation, and streaming reads for bzip2, gzip, and LZ4 streams, plus seekable block-indexed bzip2 access. All functions accept `threads=0` to choose a worker count automatically and `memory_limit` (default 1 GiB) to bound scheduled in-flight work.
 
 ```{python}
 compressed = compress(b"hello world" * 100, "gzip", level=6)
 assert decompress(compressed) == b"hello world" * 100
 assert test(compressed) is None
-assert scan(compress(b"hello", "bzip2")).blocks[0].bit_offset == 32
 ```
 
 Corrupt compressed data or failed checksum validation raises `BadCompressedFile`, invalid formats or indexes raise `ValueError`, and I/O failures raise `OSError`.
@@ -15,17 +14,16 @@ Corrupt compressed data or failed checksum validation raises `BadCompressedFile`
 
 import io, os
 from pathlib import Path
-from typing import Literal, NamedTuple
+from typing import Literal
 
-from ._core import DEFAULT_CACHE_LIMIT, DEFAULT_MEMORY_LIMIT, _IndexedReader, _Reader, __version__, _compress, _decompress, _scan, _test
+from ._core import DEFAULT_CACHE_LIMIT, DEFAULT_MEMORY_LIMIT, _IndexedReader, _Reader, __version__, _compress, _decompress, _test
 
 __all__ = [
     "__version__", "DEFAULT_MEMORY_LIMIT", "DEFAULT_CACHE_LIMIT",
     "compress", "decompress", "test",
     "open", "Reader",
     "build_index", "open_indexed", "IndexedBzip2File",
-    "scan",
-    "BadCompressedFile", "bz2_crc32", "ScanResult", "StreamHeaderCandidate", "BlockCandidate", "EndCandidate",
+    "BadCompressedFile", "bz2_crc32",
 ]
 
 Format = Literal["bzip2", "gzip", "lz4"]
@@ -229,57 +227,6 @@ class IndexedBzip2File(io.RawIOBase):
         super().close()
 
 
-"""## Structural scanning
-
-`scan` locates candidate bzip2 stream headers, block markers, and stream ends without decoding. Returned offsets are unvalidated candidates; use `test`, `decompress`, `build_index`, or `open` when validation is required.
-
-```python
-import bz2
-
-res = scan(bz2.compress(b"hello"))
-assert res.blocks[0].bit_offset == 32
-```
-"""
-
-
-def scan(
-    data: bytes, # Raw bytes to scan for bzip2 markers
-) -> "ScanResult":
-    "Find candidate bzip2 stream headers, bit-level block markers, and stream ends in `data` without decoding."
-    streams, blocks, stream_ends = _scan(data)
-    streams = [StreamHeaderCandidate(*item) for item in streams]
-    blocks = [BlockCandidate(*item) for item in blocks]
-    stream_ends = [EndCandidate(*item) for item in stream_ends]
-    return ScanResult(streams, blocks, stream_ends)
-
-
 """## Helpers"""
 
 from ._core import BadCompressedFile, bz2_crc32
-
-
-class StreamHeaderCandidate(NamedTuple):
-    "Candidate bzip2 stream header located by `scan`."
-    byte_offset: int     # Byte offset of the `BZh` header
-    block_size_100k: int # Block size digit (`1`..`9`, in 100 KB units)
-
-
-class BlockCandidate(NamedTuple):
-    "Candidate bzip2 block marker located by `scan`."
-    bit_offset: int   # Bit offset of the 48-bit block magic
-    expected_crc: int # 32-bit block CRC recorded in the header
-    randomized: bool  # Whether the legacy randomized flag bit is set
-    orig_ptr: int     # 24-bit Burrows-Wheeler origin pointer
-
-
-class EndCandidate(NamedTuple):
-    "Candidate bzip2 end-of-stream marker located by `scan`."
-    bit_offset: int          # Bit offset of the 48-bit end-of-stream magic
-    expected_stream_crc: int # Combined 32-bit stream CRC
-
-
-class ScanResult(NamedTuple):
-    "Candidate markers returned by `scan`."
-    streams: list[StreamHeaderCandidate] # Candidate stream headers
-    blocks: list[BlockCandidate]         # Candidate block markers
-    stream_ends: list[EndCandidate]      # Candidate end-of-stream markers
