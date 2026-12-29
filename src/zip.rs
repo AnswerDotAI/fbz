@@ -4,7 +4,7 @@ use fs::{File, Metadata};
 use std::path::Component;
 use std::{fs, io::{self, Write}, path::{Path, PathBuf}, time::UNIX_EPOCH};
 
-use crate::{EncodeOptions, Error, Result, deflate, deflate_encode, pipeline::{Job, PipelineLimits, Workers, run_ordered}};
+use crate::{EncodeOptions, Error, Result, deflate_encode, pipeline::{Job, PipelineLimits, Workers, run_ordered}};
 
 const UTF8_NAME: u16 = 0x0800;
 const DATA_DESCRIPTOR: u16 = 0x0008;
@@ -147,11 +147,14 @@ impl Record<'_> {
 
 fn may_need_zip64(size: u64) -> bool { size >= 0xff00_0000 }
 
-fn prepare(entry: &Entry, level: u8) -> Result<(Record<'_>, Vec<u8>)> {
+fn prepare(entry: &Entry, options: EncodeOptions) -> Result<(Record<'_>, Vec<u8>)> {
     let plain = match entry.kind { Kind::Directory => Vec::new(), Kind::Symlink => symlink_bytes(&entry.source)?, Kind::File => fs::read(&entry.source)? };
     let uncompressed = plain.len() as u64;
     let (method, crc, bytes) = if entry.kind == Kind::File {
-        let (encoded, report) = deflate_encode::compress_bytes_serial(&plain, level);
+        let mut encoded = Vec::with_capacity(plain.len() / 2);
+        let mut encoder = deflate_encode::Encoder::new(&mut encoded, EncodeOptions { threads: 1, ..options })?;
+        encoder.write_all(&plain)?;
+        let (_, report) = encoder.finish()?;
         if encoded.len() < plain.len() { (METHOD_DEFLATE, report.crc, encoded) } else { (METHOD_STORED, report.crc, plain) }
     } else { (METHOD_STORED, crc32fast::hash(&plain), plain) };
     let zip64 = may_need_zip64(uncompressed);
@@ -166,10 +169,13 @@ fn write_prepared<'a, W: Write>(output: &mut CountingWriter<W>, (mut record, byt
 }
 
 fn write_streamed<'a, W: Write>(output: &mut CountingWriter<W>, entry: &'a Entry, options: EncodeOptions) -> Result<Record<'a>> {
+    let mut file = File::open(&entry.source)?;
     let mut record = Record { entry, method: METHOD_DEFLATE, crc: 0, compressed: 0, uncompressed: 0, offset: output.position, zip64: may_need_zip64(entry.size),
         streamed: true };
     output.write_all(&record.local_header()?)?;
-    let report = deflate::compress_to_writer(&mut File::open(&entry.source)?, output, options)?;
+    let mut encoder = deflate_encode::Encoder::new(&mut *output, options)?;
+    io::copy(&mut file, &mut encoder)?;
+    let (_, report) = encoder.finish()?;
     (record.crc, record.compressed, record.uncompressed) = (report.crc, report.output_len, report.input_len);
     output.write_all(&record.descriptor()?)?;
     Ok(record)
@@ -209,27 +215,24 @@ pub fn create_to_writer<W: Write + ?Sized>(inputs: &[PathInput], output: &mut W,
     let mut entries = inputs.iter().map(entry).collect::<Result<Vec<_>>>()?;
     entries.sort_unstable_by(|left, right| left.name.cmp(&right.name));
     for pair in entries.windows(2) { if pair[0].name == pair[1].name { return Err(invalid(format!("duplicate ZIP path {}", pair[0].name))); } }
-    let file_count = entries.iter().filter(|entry| entry.kind == Kind::File).count();
-    let threshold = if file_count == 1 { SINGLE_ENTRY_PARALLEL } else { MULTI_ENTRY_PARALLEL };
-    let small_reservation = |entry: &Entry| match entry.kind {
-        Kind::File => (entry.size as usize).saturating_mul(2).saturating_add(SMALL_WORKING_MEMORY),
-        Kind::Directory | Kind::Symlink => entry.size as usize + 1024,
-    };
-    let (large, small): (Vec<_>, Vec<_>) = entries.iter().partition(|entry| {
-        entry.kind == Kind::File && (entry.size >= threshold || entry.size > usize::MAX as u64 || small_reservation(entry) > options.memory_limit)
-    });
+    let (files, other): (Vec<_>, Vec<_>) = entries.iter().partition(|entry| entry.kind == Kind::File);
+    if !files.is_empty() { deflate_encode::validate_options(options)?; }
+    let threshold = if files.len() == 1 { SINGLE_ENTRY_PARALLEL } else { MULTI_ENTRY_PARALLEL };
+    let small_reservation = |entry: &Entry| (entry.size as usize).saturating_mul(2).saturating_add(SMALL_WORKING_MEMORY);
+    let (large, small): (Vec<_>, Vec<_>) = files.into_iter().partition(|entry| entry.size >= threshold || small_reservation(entry) > options.memory_limit);
 
     let mut output = CountingWriter { inner: output, position: 0 };
     let mut records = Vec::with_capacity(entries.len());
+    for entry in other { records.push(write_prepared(&mut output, prepare(entry, options)?)?); }
     for entry in large { records.push(write_streamed(&mut output, entry, options)?); }
     if options.resolved_threads() == 1 || small.len() <= 1 {
-        for entry in small { records.push(write_prepared(&mut output, prepare(entry, options.level_or(6))?)?); }
+        for entry in small { records.push(write_prepared(&mut output, prepare(entry, options)?)?); }
     } else {
         let jobs: Vec<_> = small.into_iter().enumerate().map(|(key, entry)| Job { key, reservation: small_reservation(entry), payload: entry }).collect();
         let workers = options.resolved_threads().min(jobs.len());
         run_ordered(
-            Workers::Count(workers), &jobs, PipelineLimits { memory: options.memory_limit, active: workers },
-            |_: &mut (), entry| prepare(entry, options.level_or(6)), |result| result.as_ref().map_or(0, |(_, bytes)| bytes.capacity()), |results| {
+            Workers::Count(workers), &jobs, PipelineLimits { memory: options.memory_limit, active: workers.saturating_mul(4) },
+            |_: &mut (), entry| prepare(entry, options), |result| result.as_ref().map_or(0, |(_, bytes)| bytes.capacity()), |results| {
                 for key in 0..jobs.len() { records.push(write_prepared(&mut output, results.take(key)??)?); }
                 Ok(())
             })?;

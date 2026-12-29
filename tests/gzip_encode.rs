@@ -3,7 +3,7 @@ mod support;
 
 use std::io::Write;
 
-use fbz::{DecodeOptions, EncodeOptions, gzip};
+use fbz::{DecodeOptions, EncodeFormat, EncodeOptions, compress, gzip};
 use flate2::read::GzDecoder;
 
 #[test]
@@ -12,7 +12,7 @@ fn gzip_encoder_roundtrips_with_fbz_and_flate2() {
     for (index, input) in inputs.into_iter().enumerate() {
         let threads = if index < 2 { 1 } else { 4 };
         let options = EncodeOptions { threads, memory_limit: 64 * 1024 * 1024, level: Some(6) };
-        let encoded = gzip::compress(&input, options).unwrap();
+        let encoded = compress(&input, EncodeFormat::Gzip, options).unwrap();
         assert_eq!(gzip::decompress(&encoded, DecodeOptions::default()).unwrap(), input);
 
         let mut decoded = Vec::new();
@@ -38,9 +38,9 @@ fn gzip_encoder_accepts_incremental_writes_and_flushes() {
 
 #[test]
 fn gzip_encoder_rejects_invalid_options() {
-    let error = gzip::compress(b"data", EncodeOptions { level: Some(0), ..EncodeOptions::default() }).unwrap_err();
+    let error = compress(b"data", EncodeFormat::Gzip, EncodeOptions { level: Some(0), ..EncodeOptions::default() }).unwrap_err();
     assert!(error.to_string().contains("level"));
-    let error = gzip::compress(b"data", EncodeOptions { memory_limit: 1, ..EncodeOptions::default() }).unwrap_err();
+    let error = compress(b"data", EncodeFormat::Gzip, EncodeOptions { memory_limit: 1, ..EncodeOptions::default() }).unwrap_err();
     assert!(error.to_string().contains("memory limit"));
     let mut output = b"unchanged".to_vec();
     assert!(gzip::Encoder::new(&mut output, EncodeOptions { memory_limit: 1, ..EncodeOptions::default() }).is_err());

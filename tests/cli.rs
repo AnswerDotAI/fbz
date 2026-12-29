@@ -213,6 +213,9 @@ fn archive_strip_root_and_skip_unreadable_stream_cleanly() {
     let run_empty_excl = binary().args(["c", "--format", "tar-gzip", "-o", "-", "-E", ".solveit", "--strip-root"]).arg(&empty).output().unwrap();
     let no_out = binary().current_dir(&root).args(["c", "--format", "tar-gzip", "."]).output().unwrap();
     let file_strip = binary().args(["c", "--format", "tar-gzip", "-o", "-", "--strip-root", "--skip-unreadable"]).arg(&sfile).output().unwrap();
+    let unreadable_root = binary().args(["c", "--format", "tar-gzip", "-o", "-", "--skip-unreadable"]).arg(&sdir).output().unwrap();
+    let filtered_unreadable =
+        binary().args(["c", "--format", "tar-gzip", "-o", "-", "-q", "--include", "home/u1/private", "--skip-unreadable"]).arg(&root).output().unwrap();
     if non_root {
         fs::set_permissions(&sfile, fs::Permissions::from_mode(0o644)).unwrap();
         fs::set_permissions(&sdir, fs::Permissions::from_mode(0o755)).unwrap();
@@ -229,6 +232,11 @@ fn archive_strip_root_and_skip_unreadable_stream_cleanly() {
     assert!(run_empty_excl.status.success() && tar_names(&run_empty_excl.stdout).is_empty());
     assert_eq!(no_out.status.code(), Some(2));
     assert_eq!(file_strip.status.code(), Some(2));
+    if non_root {
+        assert!(unreadable_root.status.success() && tar_names(&unreadable_root.stdout).is_empty());
+        assert_eq!(String::from_utf8_lossy(&unreadable_root.stderr).matches("skipping unreadable").count(), 1);
+        assert!(filtered_unreadable.status.success() && tar_names(&filtered_unreadable.stdout).is_empty());
+    }
 }
 
 #[test]

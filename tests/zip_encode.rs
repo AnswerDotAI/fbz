@@ -28,6 +28,15 @@ fn zip_encoder_roundtrips_files_and_directories() {
     let repeated = Command::new("unzip").args(["-p", path.to_str().unwrap(), "bundle/repeated.bin"]).output().unwrap();
     assert!(repeated.status.success());
     assert_eq!(repeated.stdout, b"repeat me".repeat(200_000));
+
+    let tiny = EncodeOptions { threads: 4, memory_limit: 512, level: None };
+    let dirs = [PathInput { source: source.clone(), archive_path: "a".into() }, PathInput { source: directory.path().into(), archive_path: "b".into() }];
+    assert_eq!(create_to_writer(&dirs, &mut Vec::new(), tiny).unwrap().entries, 2);
+    let mut partial = Vec::new();
+    assert!(
+        create_to_writer(&[dirs[0].clone(), PathInput { source: source.join("small.txt"), archive_path: "a/small.txt".into() }], &mut partial, tiny).is_err()
+    );
+    assert!(partial.is_empty());
 }
 
 #[test]

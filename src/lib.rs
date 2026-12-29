@@ -25,7 +25,7 @@ mod source;
 mod stream;
 pub mod zip;
 
-pub use bz2_encode::{EncodeReport as Bzip2EncodeReport, Encoder as Bzip2Encoder, compress as compress_bzip2, compress_to_writer as compress_bzip2_to_writer};
+pub use bz2_encode::{EncodeReport as Bzip2EncodeReport, Encoder as Bzip2Encoder};
 pub use crc::{bz2_crc32, combine_stream_crc};
 pub use decode::{DEFAULT_MEMORY_LIMIT, DecodeOptions, DecodeProgress};
 #[cfg(feature = "index")]

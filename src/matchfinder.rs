@@ -40,12 +40,12 @@ impl LatestMatch {
     pub fn insert(&mut self, bytes: &[u8], position: usize) { if position + 4 <= bytes.len() { self.head[Self::hash(bytes, position)] = position as u32; } }
 }
 
-pub(crate) struct HashChain { head: Vec<u32>, previous: Option<Vec<u32>>, window: usize }
+pub(crate) struct HashChain { head: Vec<u32>, previous: Vec<u32>, window: usize }
 
 impl HashChain {
-    pub fn new(input_len: usize, window: usize, max_chain: usize) -> Self {
+    pub fn new(input_len: usize, window: usize) -> Self {
         assert!(input_len < u32::MAX as usize);
-        Self { head: vec![NONE; HASH_SIZE], previous: (max_chain > 1).then(|| vec![NONE; input_len]), window }
+        Self { head: vec![NONE; HASH_SIZE], previous: vec![NONE; input_len], window }
     }
 
     fn hash(bytes: &[u8], position: usize) -> usize {
@@ -56,22 +56,22 @@ impl HashChain {
     pub fn insert(&mut self, bytes: &[u8], position: usize) {
         if position + 2 >= bytes.len() { return; }
         let slot = Self::hash(bytes, position);
-        if let Some(previous) = &mut self.previous { previous[position] = self.head[slot]; }
+        self.previous[position] = self.head[slot];
         self.head[slot] = position as u32;
     }
 
     pub fn best_match(&self, bytes: &[u8], position: usize, max_length: usize, min_length: usize, max_chain: usize) -> (usize, usize) {
-        if position + min_length > bytes.len() || min_length < 3 { return (0, 0); }
+        let limit = bytes.len().saturating_sub(position).min(max_length);
+        if limit < min_length || min_length < 3 { return (0, 0); }
         let mut candidate = self.head[Self::hash(bytes, position)];
         let minimum = position.saturating_sub(self.window);
-        let limit = (bytes.len() - position).min(max_length);
         let mut best_length = min_length - 1;
         let mut best_distance = 0;
         let mut searched = 0;
         while candidate != NONE && candidate as usize >= minimum && searched < max_chain {
             let candidate_position = candidate as usize;
             let distance = position - candidate_position;
-            if bytes[candidate_position] == bytes[position] && bytes.get(candidate_position + best_length) == bytes.get(position + best_length) {
+            if bytes[candidate_position] == bytes[position] && bytes[candidate_position + best_length] == bytes[position + best_length] {
                 let length = match_length(bytes, candidate_position, position, limit);
                 if length > best_length {
                     best_length = length;
@@ -80,8 +80,7 @@ impl HashChain {
                 }
             }
             searched += 1;
-            if searched >= max_chain { break; }
-            candidate = self.previous.as_ref().map_or(NONE, |previous| previous[candidate_position]);
+            candidate = self.previous[candidate_position];
         }
         if best_length >= min_length { (best_length, best_distance) } else { (0, 0) }
     }

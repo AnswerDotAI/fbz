@@ -104,16 +104,6 @@ fn recv_ordered<V>(
     }
 }
 
-fn execute_job<T, O, S>(
-    index: usize, jobs: &[Job<T>], budget: &Budget<S>, sender: &mpsc::Sender<Message<O>>, execute: impl FnOnce(&T) -> O, retained_size: &impl Fn(&O) -> usize
-) -> bool {
-    let job = &jobs[index];
-    let value = execute(&job.payload);
-    let retained = retained_size(&value).min(job.reservation);
-    budget.complete(job.reservation, retained);
-    if sender.send((job.key, (retained, value))).is_ok() { true } else { budget.retire(retained); false }
-}
-
 pub(crate) struct OrderedResults<'a, T, S = ()> {
     receiver: mpsc::Receiver<Message<T>>, ready: HashMap<usize, (usize, T)>, min_key: usize, budget: &'a Budget<S>
 }
@@ -148,44 +138,63 @@ impl<T, S> OrderedResults<'_, T, S> {
     }
 }
 
-pub(crate) fn run_ordered<T: Sync, S: Default, O: Send, R>(
-    workers: Workers<'_>, jobs: &[Job<T>], limits: PipelineLimits, execute: impl Fn(&mut S, &T) -> O + Sync, retained_size: impl Fn(&O) -> usize + Sync,
-    consume: impl FnOnce(&mut OrderedResults<'_, O>) -> Result<R>) -> Result<R> {
+fn run_pipeline<T: Sync, W: Default, O: Send, S: Send, Q: Send, R>(
+    workers: Workers<'_>, jobs: &[Job<T>], limits: PipelineLimits, execute: impl Fn(&mut W, &T) -> O + Sync, retained_size: impl Fn(&O) -> usize + Sync,
+    execute_stage: Option<impl Fn(S) -> Q + Sync>, consume: impl FnOnce(&mut StagedResults<'_, O, S, Q>) -> Result<R>) -> Result<R> {
     if jobs.iter().any(|job| job.reservation > limits.memory) {
         return Err(Error::InvalidConfiguration("a parallel job reservation exceeds the memory limit".into()));
     }
-    let budget = Budget::<()>::new(limits.memory, limits.active);
-    let (sender, receiver) = mpsc::channel();
-    let (budget_ref, execute_ref, retained_ref) = (&budget, &execute, &retained_size);
-    let work_loop = &|tx: &mpsc::Sender<Message<O>>| {
-        let _guard = CancelOnPanic(budget_ref);
-        let mut state = S::default();
-        while let Some(Work::Primary(index)) = budget_ref.next_work(jobs, false) {
-            if !execute_job(index, jobs, budget_ref, tx, |payload| execute_ref(&mut state, payload), retained_ref) { return; }
+    let budget = Budget::<S>::new(limits.memory, limits.active);
+    let (primary_tx, primary_rx) = mpsc::channel();
+    let (stage_tx, stage_rx) = mpsc::channel();
+    let work_loop = &|primary_tx: &mpsc::Sender<Message<O>>, stage_tx: &mpsc::Sender<(usize, Q)>| {
+        let _guard = CancelOnPanic(&budget);
+        let mut state = W::default();
+        while let Some(work) = budget.next_work(jobs, execute_stage.is_some()) {
+            match work {
+                Work::Stage((key, retained, payload)) => {
+                    let value = execute_stage.as_ref().unwrap()(payload);
+                    budget.retire(retained);
+                    if stage_tx.send((key, value)).is_err() { return; }
+                }
+                Work::Primary(index) => {
+                    let job = &jobs[index];
+                    let value = execute(&mut state, &job.payload);
+                    let retained = retained_size(&value).min(job.reservation);
+                    budget.complete(job.reservation, retained);
+                    if primary_tx.send((job.key, (retained, value))).is_err() { budget.retire(retained); return; }
+                }
+            }
         }
     };
     thread::scope(|scope| {
         let handles: Vec<_> = match workers {
-            Workers::Pool(pool) => vec![scope.spawn(move || {
-                pool.broadcast(|_| work_loop(&sender));
-            })],
-            Workers::Count(count) => {
-                let handles = (0..count).map(|_| {
-                    let tx = sender.clone();
-                    scope.spawn(move || work_loop(&tx))
-                }).collect();
-                drop(sender);
-                handles
+            Workers::Pool(pool) => {
+                let (primary_tx, stage_tx) = (primary_tx.clone(), stage_tx.clone());
+                vec![scope.spawn(move || {
+                    pool.broadcast(|_| work_loop(&primary_tx, &stage_tx));
+                })]
             }
+            Workers::Count(count) => (0..count).map(|_| {
+                let (primary_tx, stage_tx) = (primary_tx.clone(), stage_tx.clone());
+                scope.spawn(move || work_loop(&primary_tx, &stage_tx))
+            }).collect(),
         };
+        drop((primary_tx, stage_tx));
         let result = {
             let _cancel = CancelOnDrop(&budget);
-            let mut results = OrderedResults { receiver, ready: HashMap::new(), min_key: 0, budget: &budget };
-            consume(&mut results)
+            let primary = OrderedResults { receiver: primary_rx, ready: HashMap::new(), min_key: 0, budget: &budget };
+            consume(&mut StagedResults { primary, stage_receiver: stage_rx, stage_ready: HashMap::new() })
         };
-        for worker in handles { worker.join().map_err(|_| Error::InvalidConfiguration("parallel decoder worker panicked".into()))?; }
+        for worker in handles { worker.join().map_err(|_| Error::InvalidConfiguration("parallel worker panicked".into()))?; }
         result
     })
+}
+
+pub(crate) fn run_ordered<T: Sync, S: Default, O: Send, R>(
+    workers: Workers<'_>, jobs: &[Job<T>], limits: PipelineLimits, execute: impl Fn(&mut S, &T) -> O + Sync, retained_size: impl Fn(&O) -> usize + Sync,
+    consume: impl FnOnce(&mut OrderedResults<'_, O>) -> Result<R>) -> Result<R> {
+    run_pipeline(workers, jobs, limits, execute, retained_size, None::<fn(())>, |results| consume(&mut results.primary))
 }
 
 pub(crate) struct Lease { retained: usize }
@@ -209,40 +218,7 @@ impl<'a, O, S, Q> StagedResults<'a, O, S, Q> {
 pub(crate) fn run_staged_ordered<T: Sync, O: Send, S: Send, Q: Send, R>(
     worker_count: usize, jobs: &[Job<T>], limits: PipelineLimits, execute: impl Fn(&T) -> O + Sync, retained_size: impl Fn(&O) -> usize + Sync,
     execute_stage: impl Fn(S) -> Q + Sync, consume: impl FnOnce(&mut StagedResults<'_, O, S, Q>) -> Result<R>) -> Result<R> {
-    if jobs.iter().any(|job| job.reservation > limits.memory) {
-        return Err(Error::InvalidConfiguration("a parallel job reservation exceeds the memory limit".into()));
-    }
-    let budget = Budget::<S>::new(limits.memory, limits.active);
-    let (primary_sender, primary_receiver) = mpsc::channel();
-    let (stage_result_sender, stage_receiver) = mpsc::channel();
-    let (budget_ref, execute_ref, retained_ref, stage_ref) = (&budget, &execute, &retained_size, &execute_stage);
-    thread::scope(|scope| {
-        let workers: Vec<_> = (0..worker_count).map(|_| {
-            let (primary_sender, stage_result_sender) = (primary_sender.clone(), stage_result_sender.clone());
-            scope.spawn(move || {
-                let _guard = CancelOnPanic(budget_ref);
-                while let Some(work) = budget_ref.next_work(jobs, true) {
-                    match work {
-                        Work::Stage((key, retained, payload)) => {
-                            let value = stage_ref(payload);
-                            budget_ref.retire(retained);
-                            if stage_result_sender.send((key, value)).is_err() { return; }
-                        }
-                        Work::Primary(index) => { if !execute_job(index, jobs, budget_ref, &primary_sender, execute_ref, retained_ref) { return; } }
-                    }
-                }
-            })
-        }).collect();
-        drop((primary_sender, stage_result_sender));
-        let result = {
-            let _cancel = CancelOnDrop(&budget);
-            let primary = OrderedResults { receiver: primary_receiver, ready: HashMap::new(), min_key: 0, budget: &budget };
-            let mut results = StagedResults { primary, stage_receiver, stage_ready: HashMap::new() };
-            consume(&mut results)
-        };
-        for worker in workers { worker.join().map_err(|_| Error::InvalidConfiguration("parallel decoder worker panicked".into()))?; }
-        result
-    })
+    run_pipeline(Workers::Count(worker_count), jobs, limits, |_: &mut (), job| execute(job), retained_size, Some(execute_stage), consume)
 }
 
 type StreamingMessage<T> = (usize, thread::Result<T>);
@@ -252,31 +228,35 @@ type StreamingMessage<T> = (usize, thread::Result<T>);
 /// Reservations cover both a job's owned input and its retained result until the coordinator consumes that result. This is deliberately conservative:
 /// codecs can account for temporary worker allocations in the reservation too.
 pub(crate) struct StreamingOrdered<T> {
-    pool: ThreadPool, sender: mpsc::Sender<StreamingMessage<T>>, receiver: mpsc::Receiver<StreamingMessage<T>>, ready: HashMap<usize, thread::Result<T>>,
-    next_submit: usize, next_take: usize, max_active: usize, cancelled: Arc<AtomicBool>
+    pool: Option<ThreadPool>, thread_name: &'static str, sender: mpsc::Sender<StreamingMessage<T>>, receiver: mpsc::Receiver<StreamingMessage<T>>,
+    ready: HashMap<usize, thread::Result<T>>, next_submit: usize, next_take: usize, max_active: usize, cancelled: Arc<AtomicBool>
 }
 
 impl<T: Send + 'static> StreamingOrdered<T> {
     pub fn new(threads: usize, memory_limit: usize, reservation: usize, thread_name: &'static str) -> Result<Self> {
         if reservation > memory_limit { return Err(Error::InvalidConfiguration("a streaming job reservation exceeds the memory limit".into())); }
         let max_active = threads.max(1).min((memory_limit / reservation.max(1)).max(1));
-        let pool = thread_pool(max_active, thread_name)?;
         let (sender, receiver) = mpsc::channel();
-        Ok(Self { pool, sender, receiver, ready: HashMap::new(), next_submit: 0, next_take: 0, max_active, cancelled: Arc::new(AtomicBool::new(false)) })
+        Ok(Self { pool: None, thread_name, sender, receiver, ready: HashMap::new(), next_submit: 0, next_take: 0, max_active,
+            cancelled: Arc::new(AtomicBool::new(false)) })
     }
 
     pub fn can_submit(&self) -> bool { self.next_submit - self.next_take < self.max_active }
 
-    pub fn submit(&mut self, job: impl FnOnce() -> T + Send + 'static) -> Result<()> {
+    pub fn submit(&mut self, drain: bool, job: impl FnOnce() -> T + Send + 'static) -> Result<()> {
         if !self.can_submit() { return Err(Error::InvalidConfiguration("streaming pipeline is full".into())); }
         let key = self.next_submit;
+        if self.max_active == 1 || (drain && !self.has_pending()) {
+            self.next_submit += 1;
+            self.ready.insert(key, catch_unwind(AssertUnwindSafe(job)));
+            return Ok(());
+        }
+        let pool = match &mut self.pool { Some(pool) => pool, None => self.pool.insert(thread_pool(self.max_active, self.thread_name)?) };
         self.next_submit += 1;
-        let sender = self.sender.clone();
-        let cancelled = Arc::clone(&self.cancelled);
-        self.pool.spawn(move || {
+        let (sender, cancelled) = (self.sender.clone(), Arc::clone(&self.cancelled));
+        pool.spawn(move || {
             if cancelled.load(Ordering::Relaxed) { return; }
-            let result = catch_unwind(AssertUnwindSafe(job));
-            let _ = sender.send((key, result));
+            let _ = sender.send((key, catch_unwind(AssertUnwindSafe(job))));
         });
         Ok(())
     }

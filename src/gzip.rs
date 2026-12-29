@@ -95,19 +95,6 @@ impl<W: Write> Write for Encoder<W> {
     fn flush(&mut self) -> io::Result<()> { self.inner.flush() }
 }
 
-pub fn compress(data: &[u8], options: EncodeOptions) -> Result<Vec<u8>> {
-    let mut output = Vec::new();
-    compress_to_writer(&mut io::Cursor::new(data), &mut output, options)?;
-    Ok(output)
-}
-
-pub fn compress_to_writer(input: &mut impl io::Read, output: &mut impl Write, options: EncodeOptions) -> Result<EncodeReport> {
-    let mut encoder = Encoder::new(output, options)?;
-    io::copy(input, &mut encoder)?;
-    let (_, report) = encoder.finish()?;
-    Ok(report)
-}
-
 #[derive(Clone, Debug)]
 struct Header { deflate_start: usize, mtime: u32, extra_flags: u8, operating_system: u8, name: Option<Vec<u8>>, comment: Option<Vec<u8>> }
 
@@ -273,7 +260,7 @@ fn decode_segment(data: &[u8], start_bit: usize, stop_bit: usize, output_limit: 
         let final_block = decode_block(&mut bits, &mut emitter, 0, &mut blocks, &mut |_| {})
             .map_err(|error| if emitter.over_budget { SegmentError::Budget(error) } else { SegmentError::Invalid })?;
         emitter.try_clean();
-        if final_block { bits.align_byte(); break true; }
+        if final_block { break true; }
         if bits.position_bits() >= stop_bit && blocks.last().is_some_and(|block| block.kind == BlockKind::DynamicHuffman) { break false; }
     };
     let mut clean_crc = Hasher::new();
@@ -426,15 +413,17 @@ impl<'a, W: OutputSink + ?Sized, P: FnMut(DecodeProgress) + ?Sized> SegmentCommi
         Ok(())
     }
 
-    fn decode_streaming(&mut self, data: &[u8], start_bit: usize, stop_bit: usize, predecessor: &[u8]) -> Result<(usize, bool, Vec<u8>)> {
+    fn decode_streaming(&mut self, data: &[u8], start_bit: usize, stop_bit: Option<usize>, predecessor: &[u8]) -> Result<(usize, bool, Vec<u8>)> {
         let mut bits = Bits::at(data, start_bit)?;
         let mut emitter = Emitter::with_history(self.output, self.decoded_base, self.decoded, predecessor);
         let final_block = loop {
             let final_block = decode_block(&mut bits, &mut emitter, self.member, &mut self.blocks, &mut |progress| (self.progress)(progress))?;
-            if final_block { bits.align_byte(); break true; }
-            if bits.position_bits() >= stop_bit && self.blocks.last().is_some_and(|block| block.kind == BlockKind::DynamicHuffman) { break false; }
+            if final_block { break true; }
+            if stop_bit.is_some_and(|stop| bits.position_bits() >= stop) && self.blocks.last().is_some_and(|block| block.kind == BlockKind::DynamicHuffman) {
+                break false;
+            }
         };
-        let (crc, decoded, window) = emitter.finish_window()?;
+        let (crc, decoded, window) = emitter.finish_window(!final_block)?;
         self.crc.combine(&crc);
         self.decoded = decoded;
         Ok((bits.position_bits(), final_block, window))
@@ -452,25 +441,12 @@ fn decompress_deflate_stream(
     if start_byte > end_byte { return Err(invalid("DEFLATE start exceeds end")); }
     let source_len = (end_byte - start_byte) as u64;
     let threads = if end_byte - start_byte < MIN_PARALLEL_INPUT { 1 } else { options.resolved_threads() };
-    if threads == 1 { return decompress_deflate_serial_stream(data, start_byte, output, member, decoded_base, progress); }
     let mut committer = SegmentCommitter::new(member, decoded_base, output, progress);
-    let first_stop = start_byte.saturating_add(PARALLEL_GRID).min(end_byte) * 8;
+    let first_stop = (threads > 1).then(|| start_byte.saturating_add(PARALLEL_GRID).min(end_byte) * 8);
     let (next_start, final_block, predecessor) = committer.decode_streaming(data, start_byte * 8, first_stop, &[])?;
     if final_block { return Ok(committer.into_report(source_len, next_start as u64, 0, 0)); }
     if next_start >= end_byte * 8 { return Err(invalid_bit(next_start, "unexpected end of DEFLATE data")); }
     decompress_deflate_parallel_stream(data, source_len, threads, options.memory_limit, committer, next_start, predecessor)
-}
-
-fn decompress_deflate_serial_stream(
-    data: &[u8], start_byte: usize, output: &mut impl OutputSink, member: u32, decoded_base: u64, progress: &mut impl FnMut(DecodeProgress)
-) -> Result<DeflateReport> {
-    let mut blocks = Vec::new();
-    let mut emitter = Emitter::new(output, decoded_base);
-    let mut bits = Bits::new(data, start_byte);
-    decode_deflate(&mut bits, &mut emitter, member, &mut blocks, progress)?;
-    let compressed_end_bit = bits.position_bits() as u64;
-    let (crc, decoded_len) = emitter.finish()?;
-    Ok(DeflateReport { source_len: (data.len() - start_byte) as u64, compressed_end_bit, decoded_len, crc, blocks, speculative_chunks: 0, fallback_chunks: 0 })
 }
 
 fn decompress_deflate_parallel_stream<W: OutputSink + ?Sized, P: FnMut(DecodeProgress) + ?Sized>(
@@ -515,7 +491,7 @@ fn decompress_deflate_parallel_stream<W: OutputSink + ?Sized, P: FnMut(DecodePro
                     results.retire(lease);
                     fallback_chunks += 1;
                     drain_to(resolve_sequence, results, &mut committer)?;
-                    (next_start, final_block, predecessor) = committer.decode_streaming(data, next_start, estimated_stop, &predecessor)?;
+                    (next_start, final_block, predecessor) = committer.decode_streaming(data, next_start, Some(estimated_stop), &predecessor)?;
                     key += 1;
                     continue;
                 }
@@ -565,11 +541,6 @@ fn read_zero_terminated(input: &mut Cursor<'_>, field: &str) -> Result<Vec<u8>> 
     let value = input.rest()[..length].to_vec();
     input.position += length + 1;
     Ok(value)
-}
-
-fn decode_deflate(
-    bits: &mut Bits<'_>, emitter: &mut impl DeflateOutput, member: u32, blocks: &mut Vec<Block>, progress: &mut impl FnMut(DecodeProgress)) -> Result<()> {
-    loop { if decode_block(bits, emitter, member, blocks, progress)? { return Ok(()); } }
 }
 
 fn decode_block(
@@ -741,8 +712,6 @@ fn reverse_low_bits(value: u16, count: u8) -> u16 { value.reverse_bits() >> (u16
 struct Bits<'a> { data: &'a [u8], bit: usize }
 
 impl<'a> Bits<'a> {
-    fn new(data: &'a [u8], start_byte: usize) -> Self { Self { data, bit: start_byte.saturating_mul(8) } }
-
     fn at(data: &'a [u8], bit: usize) -> Result<Self> {
         if bit > data.len().saturating_mul(8) { return Err(invalid_bit(bit, "unexpected end of DEFLATE data")); }
         Ok(Self { data, bit })
@@ -757,13 +726,9 @@ impl<'a> Bits<'a> {
         if self.bit.checked_add(count).is_none_or(|end| end > self.data.len().saturating_mul(8)) {
             return Err(invalid_bit(self.bit, "unexpected end of DEFLATE data"));
         }
-        let byte = self.bit / 8;
-        let shift = self.bit & 7;
-        let word = if self.data.len().saturating_sub(byte) >= 8 { u64::from_le_bytes(self.data[byte..byte + 8].try_into().unwrap()) } else {
-            self.data[byte..].iter().take(8).enumerate().fold(0_u64, |word, (index, &value)| word | u64::from(value) << (index * 8))
-        };
+        let word = word_at(self.data, self.bit / 8);
         let mask = if count == 0 { 0 } else { (1_u64 << count) - 1 };
-        Ok(((word >> shift) & mask) as u32)
+        Ok(((word >> (self.bit & 7)) & mask) as u32)
     }
 
     #[inline(always)]
@@ -799,39 +764,12 @@ trait DeflateOutput {
 struct Emitter<'a, W: ?Sized> { output: &'a mut W, buffer: Vec<u8>, history_len: usize, crc: Hasher, member_decoded: u64, decoded_base: u64 }
 
 impl<'a, W: OutputSink + ?Sized> Emitter<'a, W> {
-    fn new(output: &'a mut W, decoded_base: u64) -> Self { Self::with_history(output, decoded_base, 0, &[]) }
-
     fn with_history(output: &'a mut W, decoded_base: u64, member_decoded: u64, history: &[u8]) -> Self {
         // A flush can overshoot its target by a stored block, which is at most 64 KiB.
         let mut buffer = Vec::with_capacity(HISTORY_COMPACT + 2 * OUTPUT_CHUNK);
         let keep = history.len().min(WINDOW_SIZE);
         buffer.extend_from_slice(&history[history.len() - keep..]);
         Self { output, buffer, history_len: keep, crc: Hasher::new(), member_decoded, decoded_base }
-    }
-
-    fn decoded_position(&self) -> u64 { self.decoded_base + self.member_decoded }
-
-    fn emit_byte(&mut self, byte: u8) -> Result<()> {
-        self.buffer.push(byte);
-        self.member_decoded = self.member_decoded.checked_add(1).ok_or_else(|| invalid("decoded offset overflow"))?;
-        if self.buffer.len() - self.history_len >= OUTPUT_CHUNK { self.flush_pending()?; }
-        Ok(())
-    }
-
-    fn extend_bytes(&mut self, bytes: &[u8]) -> Result<()> {
-        self.buffer.extend_from_slice(bytes);
-        self.member_decoded = self.member_decoded.checked_add(bytes.len() as u64).ok_or_else(|| invalid("decoded offset overflow"))?;
-        if self.buffer.len() - self.history_len >= OUTPUT_CHUNK { self.flush_pending()?; }
-        Ok(())
-    }
-
-    fn copy_match(&mut self, distance: usize, length: usize) -> Result<()> {
-        let available = self.buffer.len().min(WINDOW_SIZE);
-        if distance == 0 || distance > available { return Err(invalid(format!("back-reference distance {distance} exceeds {available} available bytes"))); }
-        extend_match(&mut self.buffer, distance, length);
-        self.member_decoded = self.member_decoded.checked_add(length as u64).ok_or_else(|| invalid("decoded offset overflow"))?;
-        if self.buffer.len() - self.history_len >= OUTPUT_CHUNK { self.flush_pending()?; }
-        Ok(())
     }
 
     fn flush_pending(&mut self) -> Result<()> {
@@ -850,23 +788,38 @@ impl<'a, W: OutputSink + ?Sized> Emitter<'a, W> {
         Ok(())
     }
 
-    fn finish(mut self) -> Result<(u32, u64)> { self.flush_pending()?; Ok((self.crc.finalize(), self.member_decoded)) }
-
-    fn finish_window(mut self) -> Result<(Hasher, u64, Vec<u8>)> {
+    fn finish_window(mut self, keep_window: bool) -> Result<(Hasher, u64, Vec<u8>)> {
         self.flush_pending()?;
-        let keep = self.buffer.len().min(WINDOW_SIZE);
-        Ok((self.crc, self.member_decoded, self.buffer[self.buffer.len() - keep..].to_vec()))
+        let window = if keep_window { let keep = self.buffer.len().min(WINDOW_SIZE); self.buffer[self.buffer.len() - keep..].to_vec() } else { Vec::new() };
+        Ok((self.crc, self.member_decoded, window))
     }
 }
 
 impl<W: OutputSink + ?Sized> DeflateOutput for Emitter<'_, W> {
-    fn total_decoded(&self) -> u64 { self.decoded_position() }
+    fn total_decoded(&self) -> u64 { self.decoded_base + self.member_decoded }
 
-    fn emit(&mut self, byte: u8) -> Result<()> { self.emit_byte(byte) }
+    fn emit(&mut self, byte: u8) -> Result<()> {
+        self.buffer.push(byte);
+        self.member_decoded = self.member_decoded.checked_add(1).ok_or_else(|| invalid("decoded offset overflow"))?;
+        if self.buffer.len() - self.history_len >= OUTPUT_CHUNK { self.flush_pending()?; }
+        Ok(())
+    }
 
-    fn extend(&mut self, bytes: &[u8]) -> Result<()> { self.extend_bytes(bytes) }
+    fn extend(&mut self, bytes: &[u8]) -> Result<()> {
+        self.buffer.extend_from_slice(bytes);
+        self.member_decoded = self.member_decoded.checked_add(bytes.len() as u64).ok_or_else(|| invalid("decoded offset overflow"))?;
+        if self.buffer.len() - self.history_len >= OUTPUT_CHUNK { self.flush_pending()?; }
+        Ok(())
+    }
 
-    fn copy(&mut self, distance: usize, length: usize) -> Result<()> { self.copy_match(distance, length) }
+    fn copy(&mut self, distance: usize, length: usize) -> Result<()> {
+        let available = self.buffer.len().min(WINDOW_SIZE);
+        if distance == 0 || distance > available { return Err(invalid(format!("back-reference distance {distance} exceeds {available} available bytes"))); }
+        extend_match(&mut self.buffer, distance, length);
+        self.member_decoded = self.member_decoded.checked_add(length as u64).ok_or_else(|| invalid("decoded offset overflow"))?;
+        if self.buffer.len() - self.history_len >= OUTPUT_CHUNK { self.flush_pending()?; }
+        Ok(())
+    }
 }
 
 pub fn crc32(data: &[u8]) -> u32 { crc32fast::hash(data) }

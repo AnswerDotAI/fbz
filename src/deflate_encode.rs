@@ -1,4 +1,4 @@
-use std::{io::{self, Read, Write}, mem};
+use std::{io::{self, Write}, mem};
 
 use crc32fast::Hasher;
 
@@ -91,7 +91,7 @@ fn sync_boundary(output: &mut BitWriter) {
 fn tokenize(bytes: &[u8], prefix_len: usize, level: u8) -> Vec<Token> {
     let mut tokens = Vec::with_capacity(bytes.len() - prefix_len);
     let max_chain = chain_depth(level);
-    let mut finder = HashChain::new(bytes.len(), WINDOW_SIZE, max_chain);
+    let mut finder = HashChain::new(bytes.len(), WINDOW_SIZE);
     let dictionary_start = prefix_len.saturating_sub(WINDOW_SIZE);
     for position in dictionary_start..prefix_len { finder.insert(bytes, position); }
     let mut position = prefix_len;
@@ -201,9 +201,9 @@ fn encode_stored(bytes: &[u8]) -> Vec<u8> {
 
 struct Segment { encoded: Vec<u8>, input_len: usize, crc: Hasher }
 
-fn encode_segment(buffer: Vec<u8>, prefix_len: usize, level: u8) -> Segment {
+fn encode_segment(buffer: &[u8], prefix_len: usize, level: u8) -> Segment {
     let plain = &buffer[prefix_len..];
-    let tokens = tokenize(&buffer, prefix_len, level);
+    let tokens = tokenize(buffer, prefix_len, level);
     let (raw_lit_freq, raw_dist_freq) = frequencies(&tokens);
     let fixed_bytes = encoded_bytes(3 + token_bits(&raw_lit_freq, &raw_dist_freq, &FIXED_LIT.1, &FIXED_DIST.1));
     let stored_bytes = plain.len() + plain.len().div_ceil(u16::MAX as usize) * 5;
@@ -271,35 +271,6 @@ fn final_block() -> Vec<u8> {
     output.finish_aligned()
 }
 
-pub(crate) fn compress_bytes_serial(data: &[u8], level: u8) -> (Vec<u8>, EncodeReport) {
-    let mut output = Vec::with_capacity(data.len() / 2);
-    let mut crc = Hasher::new();
-    let mut previous = Vec::new();
-    for chunk in data.chunks(TARGET_SEGMENT_SIZE) {
-        let mut buffer = Vec::with_capacity(previous.len() + chunk.len());
-        buffer.extend_from_slice(&previous);
-        buffer.extend_from_slice(chunk);
-        let segment = encode_segment(buffer, previous.len(), level);
-        output.extend_from_slice(&segment.encoded);
-        crc.combine(&segment.crc);
-        let keep = chunk.len().min(WINDOW_SIZE);
-        if chunk.len() >= WINDOW_SIZE {
-            previous.clear();
-            previous.extend_from_slice(&chunk[chunk.len() - keep..]);
-        } else {
-            previous.extend_from_slice(chunk);
-            if previous.len() > WINDOW_SIZE {
-                let discard = previous.len() - WINDOW_SIZE;
-                previous.copy_within(discard.., 0);
-                previous.truncate(WINDOW_SIZE);
-            }
-        }
-    }
-    output.extend_from_slice(&final_block());
-    let report = EncodeReport { input_len: data.len() as u64, output_len: output.len() as u64, crc: crc.finalize() };
-    (output, report)
-}
-
 pub struct Encoder<W: Write> {
     output: W, level: u8, pipeline: StreamingOrdered<Segment>, buffer: Vec<u8>, prefix_len: usize, segment_size: usize, crc: Hasher, input_len: u64,
     output_len: u64
@@ -324,7 +295,7 @@ impl<W: Write> Encoder<W> {
         Ok(())
     }
 
-    fn submit_buffer(&mut self, keep_window: bool) -> Result<()> {
+    fn submit_buffer(&mut self, keep_window: bool, drain: bool) -> Result<()> {
         if self.buffer.len() == self.prefix_len { return Ok(()); }
         while !self.pipeline.can_submit() { self.commit_next()?; }
         let (next, keep) = if keep_window {
@@ -336,11 +307,11 @@ impl<W: Write> Encoder<W> {
         let buffer = mem::replace(&mut self.buffer, next);
         let (prefix_len, level) = (self.prefix_len, self.level);
         self.prefix_len = keep;
-        self.pipeline.submit(move || encode_segment(buffer, prefix_len, level))
+        self.pipeline.submit(drain, move || encode_segment(&buffer, prefix_len, level))
     }
 
     fn flush_segments(&mut self, keep_window: bool) -> Result<()> {
-        self.submit_buffer(keep_window)?;
+        self.submit_buffer(keep_window, true)?;
         while self.pipeline.has_pending() { self.commit_next()?; }
         Ok(())
     }
@@ -360,22 +331,15 @@ impl<W: Write> Write for Encoder<W> {
     fn write(&mut self, mut bytes: &[u8]) -> io::Result<usize> {
         let total = bytes.len();
         while !bytes.is_empty() {
-            if self.buffer.is_empty() { self.buffer.reserve(self.segment_size); }
+            if self.buffer.is_empty() { self.buffer.reserve(bytes.len().min(self.segment_size)); }
             let used = self.buffer.len() - self.prefix_len;
             let take = bytes.len().min(self.segment_size - used);
             self.buffer.extend_from_slice(&bytes[..take]);
             bytes = &bytes[take..];
-            if self.buffer.len() - self.prefix_len == self.segment_size { self.submit_buffer(true).map_err(Error::into_io)?; }
+            if self.buffer.len() - self.prefix_len == self.segment_size { self.submit_buffer(true, false).map_err(Error::into_io)?; }
         }
         Ok(total)
     }
 
     fn flush(&mut self) -> io::Result<()> { self.flush_segments(true).map_err(Error::into_io)?; self.output.flush() }
-}
-
-pub fn compress_to_writer(input: &mut impl Read, output: &mut impl Write, options: EncodeOptions) -> Result<EncodeReport> {
-    let mut encoder = Encoder::new(output, options)?;
-    io::copy(input, &mut encoder)?;
-    let (_, report) = encoder.finish()?;
-    Ok(report)
 }

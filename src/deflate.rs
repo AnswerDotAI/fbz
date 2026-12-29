@@ -1,8 +1,6 @@
 //! Raw DEFLATE compression and decompression shared by gzip and ZIP framing.
 
-use std::io::{Read, Write};
-
-use crate::{DecodeOptions, DecodeProgress, EncodeOptions, OutputSink, Result, deflate_encode, gzip};
+use crate::{DecodeOptions, DecodeProgress, OutputSink, Result, deflate_encode, gzip};
 
 pub(crate) const LENGTH_BASE: [usize; 29] = [3, 4, 5, 6, 7, 8, 9, 10, 11, 13, 15, 17, 19, 23, 27, 31, 35, 43, 51, 59, 67, 83, 99, 115, 131, 163, 195, 227, 258];
 pub(crate) const LENGTH_EXTRA: [u8; 29] = [0, 0, 0, 0, 0, 0, 0, 0, 1, 1, 1, 1, 2, 2, 2, 2, 3, 3, 3, 3, 4, 4, 4, 4, 5, 5, 5, 5, 0];
@@ -13,10 +11,6 @@ pub(crate) const CODE_LENGTH_ORDER: [usize; 19] = [16, 17, 18, 0, 8, 7, 9, 6, 10
 
 pub use deflate_encode::{EncodeReport, Encoder};
 pub use gzip::DeflateReport as Report;
-
-pub fn compress_to_writer(input: &mut impl Read, output: &mut impl Write, options: EncodeOptions) -> Result<EncodeReport> {
-    deflate_encode::compress_to_writer(input, output, options)
-}
 
 /// Decode one raw DEFLATE stream into an output sink.
 #[doc(hidden)]

@@ -10,7 +10,7 @@ mod huffman;
 mod mtf;
 mod rle1;
 
-use std::io::{self, Read, Write};
+use std::io::{self, Write};
 
 use bitwriter::BitWriter;
 
@@ -104,17 +104,17 @@ impl<W: Write> Encoder<W> {
         Ok(())
     }
 
-    fn submit_block(&mut self) -> Result<()> {
+    fn submit_block(&mut self, drain: bool) -> Result<()> {
         if self.block.is_empty() { return Ok(()); }
         while !self.pipeline.can_submit() { self.commit_next()?; }
         let rle = mem::take(&mut self.block);
         let crc = mem::replace(&mut self.block_crc, Bz2Crc::new()).finish();
         let input_len = mem::take(&mut self.block_input_len);
-        self.pipeline.submit(move || encode_block(BlockJob { rle, crc, input_len }))
+        self.pipeline.submit(drain, move || encode_block(BlockJob { rle, crc, input_len }))
     }
 
     fn commit_group(&mut self, group: rle1::Group) -> Result<()> {
-        if self.block.len() + group.encoded_len() > self.block_limit { self.submit_block()?; }
+        if self.block.len() + group.encoded_len() > self.block_limit { self.submit_block(false)?; }
         if self.block.is_empty() { self.block.reserve(self.block_limit); }
         group.write_into(&mut self.block);
         self.block_crc.push_repeat(group.byte, group.raw_len);
@@ -124,7 +124,7 @@ impl<W: Write> Encoder<W> {
 
     pub fn finish(mut self) -> Result<(W, EncodeReport)> {
         if let Some(group) = self.runs.finish() { self.commit_group(group)?; }
-        self.submit_block()?;
+        self.submit_block(true)?;
         while self.pipeline.has_pending() { self.commit_next()?; }
         self.bits.write_magic(END_MAGIC);
         self.bits.write_u32(self.combined_crc);
@@ -143,17 +143,4 @@ impl<W: Write> Write for Encoder<W> {
     }
 
     fn flush(&mut self) -> io::Result<()> { self.drain_bits().map_err(Error::into_io)?; self.output.flush() }
-}
-
-pub fn compress(data: &[u8], options: EncodeOptions) -> Result<Vec<u8>> {
-    let mut output = Vec::new();
-    compress_to_writer(&mut io::Cursor::new(data), &mut output, options)?;
-    Ok(output)
-}
-
-pub fn compress_to_writer(input: &mut impl Read, output: &mut impl Write, options: EncodeOptions) -> Result<EncodeReport> {
-    let mut encoder = Encoder::new(output, options)?;
-    io::copy(input, &mut encoder)?;
-    let (_, report) = encoder.finish()?;
-    Ok(report)
 }
