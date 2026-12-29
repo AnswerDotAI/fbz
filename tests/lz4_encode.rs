@@ -3,7 +3,7 @@ mod support;
 
 use std::io::{Read, Write};
 
-use fbz::{DecodeOptions, EncodeOptions, lz4};
+use fbz::{DecodeOptions, EncodeFormat, EncodeOptions, compress, lz4};
 use lz4_flex::frame::FrameDecoder;
 
 #[test]
@@ -12,7 +12,7 @@ fn lz4_encoder_roundtrips_with_fbz_and_lz4_flex() {
     for (index, input) in inputs.into_iter().enumerate() {
         let threads = if index < 2 { 1 } else { 4 };
         let options = EncodeOptions { threads, memory_limit: 128 * 1024 * 1024, level: Some(6) };
-        let encoded = lz4::compress(&input, options).unwrap();
+        let encoded = compress(&input, EncodeFormat::Lz4, options).unwrap();
         assert_eq!(lz4::decompress(&encoded, DecodeOptions::default()).unwrap(), input);
 
         let mut decoded = Vec::new();

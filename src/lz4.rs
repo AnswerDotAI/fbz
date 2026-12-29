@@ -8,7 +8,7 @@ use twox_hash::XxHash32;
 
 use crate::{DecodeOptions, DecodeProgress, Error, OutputSink, Result, WriterSink, cursor::Cursor, history::extend_match, pipeline::thread_pool};
 
-pub use crate::lz4_encode::{EncodeReport, Encoder, compress, compress_to_writer};
+pub use crate::lz4_encode::{EncodeReport, Encoder};
 
 pub(crate) const FRAME_MAGIC: u32 = 0x184d_2204;
 const LEGACY_MAGIC: u32 = 0x184c_2102;
@@ -72,7 +72,7 @@ fn read_u32(input: &mut Cursor<'_>, context: &str) -> Result<u32> {
     input.u32().ok_or_else(|| invalid(format!("truncated {context} at byte {}", input.position)))
 }
 
-fn xxhash32(data: &[u8]) -> u32 {
+pub(crate) fn xxhash32(data: &[u8]) -> u32 {
     let mut hasher = XxHash32::with_seed(0);
     hasher.write(data);
     hasher.finish() as u32

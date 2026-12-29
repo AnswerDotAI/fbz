@@ -66,6 +66,11 @@ fn parallel_dynamic_gzip_matches_oracle() {
     plain.extend(random_bytes(3 * 1024 * 1024));
     plain.extend(random_nibbles(20 * 1024 * 1024));
     let mut encoded = compress(&plain);
+    let parallel = deflate::decompress_to_sink_with_progress(
+        &encoded[10..encoded.len() - 8], &mut WriterSink::new(std::io::sink()),
+        DecodeOptions { threads: 4, memory_limit: 256 * 1024 * 1024, ..DecodeOptions::default() }, |_| {}).unwrap();
+    assert!(parallel.speculative_chunks > 0 && parallel.compressed_end_bit % 8 != 0);
+    assert_eq!(parallel.compressed_end_bit, parallel.blocks.last().unwrap().compressed_end_bit);
     let stored = random_bytes(20 * 1024 * 1024);
     encoded.extend(compress(&stored));
     plain.extend(stored);
@@ -134,7 +139,9 @@ fn raw_deflate_reuses_serial_and_parallel_decoder() {
         let compressed = compress_raw(&plain);
         let mut output = Vec::new();
         let mut sink = WriterSink::new(&mut output);
-        deflate::decompress_to_sink_with_progress(&compressed, &mut sink, DecodeOptions { threads: 1, ..DecodeOptions::default() }, |_| {}).unwrap();
+        let report =
+            deflate::decompress_to_sink_with_progress(&compressed, &mut sink, DecodeOptions { threads: 1, ..DecodeOptions::default() }, |_| {}).unwrap();
+        assert_eq!(report.compressed_end_bit, report.blocks.last().unwrap().compressed_end_bit);
         assert_eq!(output, plain);
     }
 }

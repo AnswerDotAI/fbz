@@ -1,9 +1,8 @@
-use fbz::lz4;
 mod support;
 
 use std::{io::Write, time::Instant};
 
-use fbz::{DecodeOptions, EncodeOptions, gzip};
+use fbz::{DecodeOptions, EncodeFormat, EncodeOptions, compress, gzip};
 use flate2::{Compression, write::GzEncoder};
 use lz4_flex::frame::FrameEncoder as Lz4Encoder;
 
@@ -26,7 +25,7 @@ fn gzip_compression_comparison() {
     let options = EncodeOptions { threads: 0, memory_limit: 1024 * 1024 * 1024, level: Some(6) };
 
     let start = Instant::now();
-    let ours = gzip::compress(&input, options).unwrap();
+    let ours = compress(&input, EncodeFormat::Gzip, options).unwrap();
     let ours_time = start.elapsed();
 
     let start = Instant::now();
@@ -47,7 +46,7 @@ fn lz4_compression_comparison() {
     let options = EncodeOptions { threads: 0, memory_limit: 1024 * 1024 * 1024, level: Some(6) };
 
     let start = Instant::now();
-    let ours = lz4::compress(&input, options).unwrap();
+    let ours = compress(&input, EncodeFormat::Lz4, options).unwrap();
     let ours_time = start.elapsed();
 
     let start = Instant::now();
@@ -68,7 +67,7 @@ fn lz4_compression_thread_sweep() {
     for threads in [1, 2, 4, 8, 12, 18] {
         let options = EncodeOptions { threads, memory_limit: 1024 * 1024 * 1024, level: None };
         let start = Instant::now();
-        let encoded = lz4::compress(&input, options).unwrap();
+        let encoded = compress(&input, EncodeFormat::Lz4, options).unwrap();
         eprintln!("LZ4 compression {threads:>2} workers: {:.3?}, {} bytes", start.elapsed(), encoded.len());
     }
 }

@@ -27,14 +27,15 @@ impl SkipPolicy {
         Ok(())
     }
 
-    /// Unwrap a result from the directory walk. If `skip` is set, a permission error gives None.
-    fn walk<T>(self, res: std::result::Result<T, rgapi::RgApiError>) -> Result<Option<T>> {
-        match res {
-            Ok(value) => Ok(Some(value)),
-            Err(err) if err.is_permission_denied() && self.skip => { if !self.quiet { eprintln!("fbz: skipping unreadable {err}"); } Ok(None) }
-            Err(err) if err.is_permission_denied() => Err(io::Error::new(ErrorKind::PermissionDenied, err.to_string()).into()),
-            Err(err) if err.is_skipped() => Err(io::Error::other(err.to_string()).into()), Err(err) => Err(invalid(err.to_string()))
+    /// Handle a directory-walk error. When `skip` is set, permission errors return the skipped path.
+    fn walk_err(self, err: rgapi::RgApiError) -> Result<Option<PathBuf>> {
+        if err.is_permission_denied() && self.skip {
+            if !self.quiet { eprintln!("fbz: skipping unreadable {err}"); }
+            return Ok(err.path().map(Path::to_path_buf));
         }
+        Err(if err.is_permission_denied() { io::Error::new(ErrorKind::PermissionDenied, err.to_string()).into() }
+        else if err.is_skipped() { io::Error::other(err.to_string()).into() }
+        else { invalid(err.to_string()) })
     }
 }
 
@@ -86,22 +87,13 @@ pub(super) fn open_regular(path: &Path) -> io::Result<Option<File>> {
     }
 }
 
-fn check_usable(path: &Path, kind: FileType, policy: SkipPolicy, log_dir: bool) -> Result<bool> {
+fn check_usable(path: &Path, kind: FileType, policy: SkipPolicy) -> Result<bool> {
     if !kind.is_file() && !kind.is_dir() && !kind.is_symlink() { policy.unsupported(path)?; return Ok(false); }
     if policy.skip && kind.is_file() {
         let Some(file) = policy.denied(open_regular(path), path)? else { return Ok(false) };
         if file.is_none() { policy.unsupported(path)?; return Ok(false); }
     }
-    if policy.skip && kind.is_dir() {
-        let dir_policy = SkipPolicy { quiet: policy.quiet || !log_dir, ..policy };
-        if dir_policy.denied(fs::read_dir(path), path)?.is_none() { return Ok(false); }
-    }
-    Ok(true)
-}
-
-fn is_usable(path: &Path, policy: SkipPolicy) -> Result<bool> {
-    let Some(meta) = policy.denied(fs::symlink_metadata(path), path)? else { return Ok(false) };
-    check_usable(path, meta.file_type(), policy, false)
+    Ok(!policy.skip || !kind.is_symlink() || policy.denied(fs::read_link(path), path)?.is_some())
 }
 
 pub(super) fn select(inputs: &[String], filters: &Filters, output: &Path, policy: SkipPolicy) -> Result<Vec<PathInput>> {
@@ -118,20 +110,26 @@ pub(super) fn select(inputs: &[String], filters: &Filters, output: &Path, policy
         if filters.strip_root && !meta.is_dir() { return Err(invalid(format!("--strip-root requires directory inputs: {input}"))); }
         let name = if filters.strip_root { PathBuf::new() } else { archive_name(Path::new(input))? };
         stripped |= name.as_os_str().is_empty();
-        if !check_usable(&root, meta.file_type(), policy, true)? { continue; }
+        if !check_usable(&root, meta.file_type(), policy)? { continue; }
         let walk = WalkOptions { roots: vec![root.clone()], hidden: true, ignore: filters.ignore, includes: filters.include.clone(),
             excludes: filters.exclude.clone(), exts: filters.extension.clone(), ..Default::default() };
         let options = FindOptions { walk, dirs: true, special_files: true, ..Default::default() };
-        let Some(found) = policy.walk(rgapi::find_iter(&options))? else { continue };
+        let found = match rgapi::find_entries(&options) { Ok(found) => found, Err(err) => { policy.walk_err(err)?; continue; } };
+        let (mut selected, mut denied) = (Vec::new(), HashSet::new());
+        for item in found {
+            match item {
+                Ok(entry) if !meta.is_dir() => selected.push((PathBuf::new(), entry.path)),
+                Ok(entry) if output.as_ref() != Some(&entry.path) && check_usable(&entry.path, entry.file_type, policy)? => {
+                    selected.push((entry.rel, entry.path));
+                }
+                Ok(_) => {}
+                Err(err) => { if let Some(path) = policy.walk_err(err)? { denied.insert(path); } }
+            }
+        }
         let mut paths = BTreeSet::new();
         // Keep an empty directory, unless a positive filter selects only its contents.
-        if meta.is_dir() && !filtered { paths.insert(PathBuf::new()); }
-        for path in found {
-            let Some(path) = policy.walk(path)? else { continue };
-            if !meta.is_dir() { paths.insert(PathBuf::new()); continue; }
-            let full = root.join(&path);
-            if output.as_ref() != Some(&full) && is_usable(&full, policy)? { paths.extend(path.ancestors().map(Path::to_path_buf)); }
-        }
+        if meta.is_dir() && !filtered && !denied.contains(&root) { paths.insert(PathBuf::new()); }
+        for (rel, path) in selected { if !denied.contains(&path) { paths.extend(rel.ancestors().map(Path::to_path_buf)); } }
         for path in paths {
             // Joining an empty path would add a trailing slash.
             let join = |base: &Path| if path.as_os_str().is_empty() { base.to_path_buf() } else { base.join(&path) };

@@ -46,10 +46,6 @@ struct Common {
     #[arg(short, long, global = true)] quiet: bool,
 }
 
-impl Common {
-    fn encode_options(&self, level: Option<u8>) -> EncodeOptions { EncodeOptions { threads: self.threads, memory_limit: self.memory_limit, level } }
-}
-
 #[derive(Subcommand)]
 enum Command {
     /// Compress files or create a tar/ZIP archive.
@@ -191,7 +187,9 @@ fn run(cli: Cli) -> Result<()> {
     let common = &cli.common;
     let options = DecodeOptions { threads: common.threads, memory_limit: common.memory_limit, ..DecodeOptions::default() };
     match &cli.command {
-        Command::Compress(args) => run_compress(args, common),
+        Command::Compress(args) => {
+            run_compress(args, EncodeOptions { threads: common.threads, memory_limit: common.memory_limit, level: args.level }, common.quiet)
+        }
         Command::Decompress(args) => run_decode(args, options, common.quiet),
         Command::List(args) => run_list(args, options, common.quiet),
         Command::Index(args) => run_index(args, options, common.quiet),
@@ -239,19 +237,19 @@ fn append_suffix(path: PathBuf, suffix: &str) -> PathBuf {
 
 fn compressed_output(input: &str, format: CompressionFormat, directory: Option<&Path>) -> PathBuf { append_suffix(placed(input, directory), format.suffix()) }
 
-fn run_compress(cli: &CompressArgs, common: &Common) -> Result<()> {
+fn run_compress(cli: &CompressArgs, options: EncodeOptions, quiet: bool) -> Result<()> {
     validate_inputs(&cli.inputs, true)?;
     let format = compression_format(cli)?;
     let codec = match format {
         CompressionFormat::Bzip2 => EncodeFormat::Bzip2, CompressionFormat::Gzip => EncodeFormat::Gzip, CompressionFormat::Lz4 => EncodeFormat::Lz4,
-        CompressionFormat::TarBzip2 => return compress_archive(cli, format, Some(EncodeFormat::Bzip2), common),
-        CompressionFormat::TarGzip => return compress_archive(cli, format, Some(EncodeFormat::Gzip), common),
-        CompressionFormat::TarLz4 => return compress_archive(cli, format, Some(EncodeFormat::Lz4), common),
-        CompressionFormat::Zip => return compress_archive(cli, format, None, common)
+        CompressionFormat::TarBzip2 => return compress_archive(cli, format, Some(EncodeFormat::Bzip2), options, quiet),
+        CompressionFormat::TarGzip => return compress_archive(cli, format, Some(EncodeFormat::Gzip), options, quiet),
+        CompressionFormat::TarLz4 => return compress_archive(cli, format, Some(EncodeFormat::Lz4), options, quiet),
+        CompressionFormat::Zip => return compress_archive(cli, format, None, options, quiet)
     };
     if cli.filters.is_set() { return Err(invalid("archive selection options require tar or ZIP compression")); }
     require_single_output(&cli.write, &cli.inputs)?;
-    compress_streams(cli, format, codec, common)
+    compress_streams(cli, format, codec, options, quiet)
 }
 
 fn archive_output(cli: &CompressArgs, format: CompressionFormat) -> Result<PathBuf> {
@@ -261,32 +259,30 @@ fn archive_output(cli: &CompressArgs, format: CompressionFormat) -> Result<PathB
     }).ok_or_else(|| invalid("archive compression requires --output for multiple inputs or '.'"))
 }
 
-fn compress_archive(cli: &CompressArgs, format: CompressionFormat, tar_codec: Option<EncodeFormat>, common: &Common) -> Result<()> {
+fn compress_archive(cli: &CompressArgs, format: CompressionFormat, tar_codec: Option<EncodeFormat>, options: EncodeOptions, quiet: bool) -> Result<()> {
     if cli.remove_input { return Err(invalid("--rm is not supported when creating archives")); }
     let output = archive_output(cli, format)?;
-    let policy = archive_create::SkipPolicy { skip: cli.filters.skip_unreadable, quiet: common.quiet };
+    let policy = archive_create::SkipPolicy { skip: cli.filters.skip_unreadable, quiet };
     let inputs = archive_create::select(&cli.inputs, &cli.filters, &output, policy)?;
-    if cli.filters.dry_run { return archive_create::preview(&inputs, &output, common.quiet); }
+    if cli.filters.dry_run { return archive_create::preview(&inputs, &output, quiet); }
     if let Some(directory) = &cli.output_dir { fs::create_dir_all(directory)?; }
-    let options = common.encode_options(cli.level);
-    write_output(&output, None, &cli.write, common.quiet, |writer| match tar_codec {
+    write_output(&output, None, &cli.write, quiet, |writer| match tar_codec {
         None => fbz::zip::create_to_writer(&inputs, writer, options).map(drop), Some(codec) => tar_create::pack(codec, &inputs, writer, options, policy)
     }).map(drop)
 }
 
-fn compress_streams(cli: &CompressArgs, format: CompressionFormat, codec: EncodeFormat, common: &Common) -> Result<()> {
+fn compress_streams(cli: &CompressArgs, format: CompressionFormat, codec: EncodeFormat, options: EncodeOptions, quiet: bool) -> Result<()> {
     if let Some(directory) = &cli.output_dir { fs::create_dir_all(directory)?; }
     for input in &cli.inputs {
         let output =
             cli.write.output.clone().unwrap_or_else(|| if input == "-" { "-".into() } else { compressed_output(input, format, cli.output_dir.as_deref()) });
-        convert(input, &output, &cli.write, cli.remove_input, common.quiet, |mut writer| {
+        convert(input, &output, &cli.write, cli.remove_input, quiet, |mut writer| {
             let (mut source, total): (Box<dyn Read>, _) = if input == "-" { (Box::new(io::stdin().lock()), 0) } else {
                 let file = File::open(input)?;
                 let total = file.metadata()?.len();
                 (Box::new(file), total)
             };
-            let mut display = ProgressDisplay::new(input, total, common.quiet || total == 0);
-            let options = common.encode_options(cli.level);
+            let mut display = ProgressDisplay::new(input, total, quiet || total == 0);
             fbz::compress_to_writer_with_progress(&mut source, &mut writer, codec, options, |progress| display.update_encode(progress)).map(drop)
         })?;
     }

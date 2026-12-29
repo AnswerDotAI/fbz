@@ -1,8 +1,8 @@
-use std::{hash::Hasher as _, io::{self, Read, Write}, mem};
+use std::{hash::Hasher as _, io::{self, Write}, mem};
 
 use twox_hash::XxHash32;
 
-use crate::{EncodeOptions, Error, Result, lz4::FRAME_MAGIC, matchfinder::{HashChain, LatestMatch, match_length}, pipeline::StreamingOrdered};
+use crate::{EncodeOptions, Error, Result, lz4::{FRAME_MAGIC, xxhash32}, matchfinder::{HashChain, LatestMatch, match_length}, pipeline::StreamingOrdered};
 
 const WINDOW_SIZE: usize = u16::MAX as usize;
 const TARGET_BLOCK_SIZE: usize = 4 * 1024 * 1024;
@@ -13,13 +13,7 @@ pub struct EncodeReport { pub input_len: u64, pub output_len: u64, pub blocks: u
 
 fn invalid(message: impl Into<String>) -> Error { Error::InvalidConfiguration(message.into()) }
 
-fn xxhash32(data: &[u8]) -> u32 {
-    let mut hasher = XxHash32::with_seed(0);
-    hasher.write(data);
-    hasher.finish() as u32
-}
-
-fn chain_depth(level: u8) -> usize { match level { 1..=6 => 1, 7 => 4, 8 => 16, 9 => 64, _ => unreachable!() } }
+fn chain_depth(level: u8) -> usize { match level { 7 => 4, 8 => 16, 9 => 64, _ => unreachable!() } }
 
 fn write_length(output: &mut Vec<u8>, mut length: usize) {
     while length >= 255 {
@@ -75,7 +69,7 @@ fn compress_block_fast(input: &[u8]) -> Vec<u8> {
 fn compress_block_high(input: &[u8], level: u8) -> Vec<u8> {
     let mut output = Vec::with_capacity(input.len() / 2);
     let max_chain = chain_depth(level);
-    let mut finder = HashChain::new(input.len(), WINDOW_SIZE, max_chain);
+    let mut finder = HashChain::new(input.len(), WINDOW_SIZE);
     let mut anchor = 0;
     let mut position = 0;
     while position + 12 <= input.len() {
@@ -155,16 +149,16 @@ impl<W: Write> Encoder<W> {
         Ok(())
     }
 
-    fn submit_buffer(&mut self) -> Result<()> {
+    fn submit_buffer(&mut self, drain: bool) -> Result<()> {
         if self.buffer.is_empty() { return Ok(()); }
         while !self.pipeline.can_submit() { self.commit_next()?; }
         let input = mem::take(&mut self.buffer);
         let level = self.level;
-        self.pipeline.submit(move || encode_block(input, level))
+        self.pipeline.submit(drain, move || encode_block(input, level))
     }
 
     fn flush_blocks(&mut self) -> Result<()> {
-        self.submit_buffer()?;
+        self.submit_buffer(true)?;
         while self.pipeline.has_pending() { self.commit_next()?; }
         Ok(())
     }
@@ -185,27 +179,14 @@ impl<W: Write> Write for Encoder<W> {
         let total = bytes.len();
         self.content_hash.write(bytes);
         while !bytes.is_empty() {
-            if self.buffer.is_empty() { self.buffer.reserve(self.block_size); }
+            if self.buffer.is_empty() { self.buffer.reserve(bytes.len().min(self.block_size)); }
             let take = bytes.len().min(self.block_size - self.buffer.len());
             self.buffer.extend_from_slice(&bytes[..take]);
             bytes = &bytes[take..];
-            if self.buffer.len() == self.block_size { self.submit_buffer().map_err(Error::into_io)?; }
+            if self.buffer.len() == self.block_size { self.submit_buffer(false).map_err(Error::into_io)?; }
         }
         Ok(total)
     }
 
     fn flush(&mut self) -> io::Result<()> { self.flush_blocks().map_err(Error::into_io)?; self.output.flush() }
-}
-
-pub fn compress(data: &[u8], options: EncodeOptions) -> Result<Vec<u8>> {
-    let mut output = Vec::new();
-    compress_to_writer(&mut io::Cursor::new(data), &mut output, options)?;
-    Ok(output)
-}
-
-pub fn compress_to_writer(input: &mut impl Read, output: &mut impl Write, options: EncodeOptions) -> Result<EncodeReport> {
-    let mut encoder = Encoder::new(output, options)?;
-    io::copy(input, &mut encoder)?;
-    let (_, report) = encoder.finish()?;
-    Ok(report)
 }
