@@ -14,8 +14,9 @@ src/decoder.rs        bzip2 block decoding and validation with 12-bit Huffman fa
 src/bz2_encode/       block-parallel BWT/MTF/Huffman bzip2 encoder
 src/encode.rs         unified stream compression API and progress adapter
 src/format.rs         internal parallel bzip2 block-marker scanner
-src/gzip.rs           gzip framing, LSB-first DEFLATE implementation, CRC32, and reports
+src/gzip.rs           gzip framing (RFC 1952), CRC32, and reports
 src/deflate.rs        format-neutral raw-DEFLATE API shared by gzip and ZIP
+src/deflate_decode.rs safe LSB-first raw-DEFLATE decoder with parallel chunking
 src/deflate_encode.rs segmented raw-DEFLATE and gzip encoder machinery
 src/lz4.rs            safe LZ4 frame/block decoder and independent-block scheduling
 src/lz4_encode.rs     independent-block LZ4 frame encoder

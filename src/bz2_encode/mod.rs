@@ -138,9 +138,9 @@ impl<W: Write> Encoder<W> {
 
 impl<W: Write> Write for Encoder<W> {
     fn write(&mut self, bytes: &[u8]) -> io::Result<usize> {
-        for &byte in bytes { if let Some(group) = self.runs.push(byte) { self.commit_group(group).map_err(Error::into_io)?; } }
+        for &byte in bytes { if let Some(group) = self.runs.push(byte) { self.commit_group(group)?; } }
         Ok(bytes.len())
     }
 
-    fn flush(&mut self) -> io::Result<()> { self.drain_bits().map_err(Error::into_io)?; self.output.flush() }
+    fn flush(&mut self) -> io::Result<()> { self.drain_bits()?; self.output.flush() }
 }

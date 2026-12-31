@@ -2,7 +2,7 @@ mod support;
 
 use std::{fs, path::PathBuf, process::Command};
 
-use fbz::{EncodeOptions, zip::{PathInput, create_to_writer}};
+use fbz::{EncodeOptions, zip::{DirOptions, PathInput, archive_dir, create_to_writer}};
 
 #[test]
 fn zip_encoder_roundtrips_files_and_directories() {
@@ -68,5 +68,30 @@ fn zip_stored_entries_are_readable_from_a_stream() {
     for (name, bytes) in files {
         let file = zip::read::read_zipfile_from_stream(&mut stream).unwrap().unwrap();
         assert_eq!((file.name(), file.crc32(), file.size()), (name, fbz::gzip::crc32(bytes), bytes.len() as u64));
+    }
+}
+
+#[test]
+fn zip_archive_dir_walks_options_and_permissions() {
+    let names = |b: Vec<u8>| zip::ZipArchive::new(std::io::Cursor::new(b)).unwrap().file_names().map(str::to_string).collect::<std::collections::BTreeSet<_>>();
+    let (tmp, opts) = (tempfile::tempdir().unwrap(), DirOptions::default());
+    let bundle = tmp.path().join("bundle");
+    fs::create_dir_all(bundle.join("sub")).unwrap();
+    fs::write(bundle.join(".hidden"), b"x").unwrap();
+    let expected: std::collections::BTreeSet<String> = ["bundle/", "bundle/.hidden", "bundle/sub/"].into_iter().map(Into::into).collect();
+    assert_eq!(names(archive_dir(bundle.join("sub/.."), opts).unwrap()), expected);
+    #[cfg(unix)]
+    if unsafe { libc::geteuid() } != 0 {
+        use std::os::unix::fs::{PermissionsExt, symlink};
+        let (secret, locked, skip) = (bundle.join("s"), bundle.join("l"), DirOptions { symlinks: false, skip_unreadable: true, ..opts });
+        symlink(".hidden", bundle.join("link")).unwrap();
+        assert!(names(archive_dir(&bundle, opts).unwrap()).contains("bundle/link"));
+        fs::create_dir(&locked).unwrap();
+        for p in [&secret, &locked.join("x")] { fs::write(p, b"no").unwrap(); }
+        for p in [&secret, &locked] { fs::set_permissions(p, fs::Permissions::from_mode(0o0)).unwrap(); }
+        let (got, fails) = (archive_dir(&bundle, skip), [archive_dir(&bundle, DirOptions { symlinks: false, ..opts }), archive_dir(&locked, skip)]);
+        for (p, m) in [(&locked, 0o755), (&secret, 0o644)] { fs::set_permissions(p, fs::Permissions::from_mode(m)).unwrap(); }
+        assert_eq!(names(got.unwrap()), expected);
+        for res in fails { assert!(matches!(res, Err(fbz::Error::Io(e)) if e.kind() == std::io::ErrorKind::PermissionDenied)); }
     }
 }

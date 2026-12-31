@@ -49,9 +49,10 @@ fn modified_time(file: &zip::read::ZipFile<'_, impl io::Read>) -> Option<SystemT
     })
 }
 
+// `zip::ZipArchive` deduplicates raw entry names into an IndexMap and discards the raw record count.
 fn central_entry_count(data: &[u8], start: u64) -> Result<usize> {
     let start = usize::try_from(start).map_err(|_| invalid("central directory offset exceeds this platform"))?;
-    let mut rest = data.get(start..).unwrap_or_default();
+    let mut rest = data.get(start..).ok_or_else(|| invalid("central directory offset exceeds the archive"))?;
     let mut count = 0;
     while rest.starts_with(b"PK\x01\x02") {
         let header = rest.get(..46).ok_or_else(|| invalid("truncated central directory entry"))?;

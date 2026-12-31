@@ -111,16 +111,17 @@ fn index_roundtrip_tamper_and_indexed_reader_seeking() {
     assert_eq!(reader.seek(SeekFrom::End(-10)).unwrap(), plain.len() as u64 - 10);
 
     let encoded_index = reader.index().to_bytes();
-    let mut loaded = IndexedReader::from_bytes_with_index(compressed.clone(), &encoded_index, 0).unwrap();
+    let mut loaded = IndexedReader::from_bytes_with_index(compressed.clone(), &encoded_index).unwrap().with_cache_limit(0);
     let mut actual = Vec::new();
     loaded.read_to_end(&mut actual).unwrap();
     assert_eq!(actual, plain);
+    assert!(matches!(IndexedReader::from_index(Source::from_bytes(b"short".to_vec()), reader.index().clone()), Err(Error::InvalidIndex(_))));
 
     for corrupt in [true, false] {
         let mut index = reader.index().clone();
         if corrupt { index.blocks[0].expected_crc ^= 1; }
         else { index.blocks[0].decoded_len -= 1; }
-        let mut bad = IndexedReader::from_source(Source::from_bytes(compressed.clone()), Some(index), DecodeOptions::default(), 0).unwrap();
+        let mut bad = IndexedReader::from_index(Source::from_bytes(compressed.clone()), index).unwrap().with_cache_limit(0);
         assert_eq!(bad.read_to_end(&mut Vec::new()).unwrap_err().kind(), ErrorKind::InvalidData);
     }
 }

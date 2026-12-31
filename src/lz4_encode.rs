@@ -2,11 +2,12 @@ use std::{hash::Hasher as _, io::{self, Write}, mem};
 
 use twox_hash::XxHash32;
 
-use crate::{EncodeOptions, Error, Result, lz4::{FRAME_MAGIC, xxhash32}, matchfinder::{HashChain, LatestMatch, match_length}, pipeline::StreamingOrdered};
+use crate::{
+    EncodeOptions, Error, Result, lz4::{BLOCK_MAX_SIZES, FLG_BLOCK_INDEPENDENT, FLG_CONTENT_CHECKSUM, FLG_VERSION, FRAME_MAGIC, UNCOMPRESSED_BIT, xxhash32},
+    matchfinder::{HashChain, LatestMatch, match_length}, pipeline::StreamingOrdered
+};
 
 const WINDOW_SIZE: usize = u16::MAX as usize;
-const TARGET_BLOCK_SIZE: usize = 4 * 1024 * 1024;
-const MIN_BLOCK_SIZE: usize = 64 * 1024;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct EncodeReport { pub input_len: u64, pub output_len: u64, pub blocks: u64 }
@@ -41,45 +42,15 @@ fn write_last_literals(output: &mut Vec<u8>, literals: &[u8]) {
     output.extend_from_slice(literals);
 }
 
-fn compress_block_fast(input: &[u8]) -> Vec<u8> {
+fn compress_block_with<const ADAPTIVE_SKIP: bool, T>(
+    input: &[u8], mut finder: T, mut find: impl FnMut(&mut T, usize, usize) -> Option<(usize, usize)>, mut insert: impl FnMut(&mut T, usize)) -> Vec<u8> {
     let mut output = Vec::with_capacity(input.len() / 2);
-    let mut finder = LatestMatch::new(WINDOW_SIZE);
-    let mut anchor = 0;
-    let mut position = 0;
+    let (mut anchor, mut position) = (0, 0);
     while position + 12 <= input.len() {
-        let max_length = input.len() - position - 5;
-        let Some(mut candidate) = finder.insert_and_find(input, position) else { position += 1 + ((position - anchor) >> 6); continue; };
-        let distance = position - candidate;
-        let mut length = match_length(input, position, candidate, max_length);
-        while position > anchor && candidate > 0 && input[position - 1] == input[candidate - 1] {
-            position -= 1;
-            candidate -= 1;
-            length += 1;
-        }
-        write_sequence(&mut output, &input[anchor..position], distance, length);
-        let end = position + length;
-        if end >= 2 { finder.insert(input, end - 2); }
-        position = end;
-        anchor = end;
-    }
-    write_last_literals(&mut output, &input[anchor..]);
-    output
-}
-
-fn compress_block_high(input: &[u8], level: u8) -> Vec<u8> {
-    let mut output = Vec::with_capacity(input.len() / 2);
-    let max_chain = chain_depth(level);
-    let mut finder = HashChain::new(input.len(), WINDOW_SIZE);
-    let mut anchor = 0;
-    let mut position = 0;
-    while position + 12 <= input.len() {
-        let max_length = input.len() - position - 5;
-        let (mut length, distance) = finder.best_match(input, position, max_length, 4, max_chain);
-        if length == 0 {
-            finder.insert(input, position);
-            position += 1;
+        let Some((mut length, distance)) = find(&mut finder, position, input.len() - position - 5) else {
+            position += if ADAPTIVE_SKIP { 1 + ((position - anchor) >> 6) } else { 1 };
             continue;
-        }
+        };
         let mut candidate = position - distance;
         while position > anchor && candidate > 0 && input[position - 1] == input[candidate - 1] {
             position -= 1;
@@ -88,7 +59,7 @@ fn compress_block_high(input: &[u8], level: u8) -> Vec<u8> {
         }
         write_sequence(&mut output, &input[anchor..position], distance, length);
         let end = position + length;
-        if end >= 2 { finder.insert(input, end - 2); }
+        if end >= 2 { insert(&mut finder, end - 2); }
         position = end;
         anchor = end;
     }
@@ -96,7 +67,20 @@ fn compress_block_high(input: &[u8], level: u8) -> Vec<u8> {
     output
 }
 
-fn compress_block(input: &[u8], level: u8) -> Vec<u8> { if level <= 6 { compress_block_fast(input) } else { compress_block_high(input, level) } }
+fn compress_block(input: &[u8], level: u8) -> Vec<u8> {
+    if level <= 6 {
+        compress_block_with::<true, _>(
+            input, LatestMatch::new(WINDOW_SIZE),
+            |finder, pos, max_len| finder.insert_and_find(input, pos).map(|c| (match_length(input, pos, c, max_len), pos - c)),
+            |finder, pos| finder.insert(input, pos))
+    } else {
+        let max_chain = chain_depth(level);
+        compress_block_with::<false, _>(input, HashChain::new(input.len(), WINDOW_SIZE), |finder, pos, max_len| {
+            let (len, dist) = finder.best_match(input, pos, max_len, 4, max_chain);
+            if len == 0 { finder.insert(input, pos); None } else { Some((len, dist)) }
+        }, |finder, pos| finder.insert(input, pos))
+    }
+}
 
 struct Block { bytes: Vec<u8>, input_len: usize, stored: bool }
 
@@ -108,14 +92,10 @@ fn encode_block(input: Vec<u8>, level: u8) -> Block {
 
 fn reservation(block_size: usize) -> usize { block_size.saturating_mul(6).saturating_add((1 << 16) * size_of::<u32>()) }
 
-fn selected_block_size(memory_limit: usize) -> Result<usize> {
-    let mut size = TARGET_BLOCK_SIZE;
-    while size > MIN_BLOCK_SIZE && reservation(size) > memory_limit { size /= 4; }
-    if reservation(size) > memory_limit { return Err(invalid(format!("compression memory limit must be at least {} bytes", reservation(size)))); }
-    Ok(size)
+fn selected_block_size(memory_limit: usize) -> Result<(u8, usize)> {
+    if let Some(&choice) = BLOCK_MAX_SIZES.iter().rev().find(|&&(_, size)| reservation(size) <= memory_limit) { return Ok(choice); }
+    Err(invalid(format!("compression memory limit must be at least {} bytes", reservation(BLOCK_MAX_SIZES[0].1))))
 }
-
-fn descriptor_code(block_size: usize) -> u8 { match block_size { 64_000..=65_536 => 4, 65_537..=262_144 => 5, 262_145..=1_048_576 => 6, _ => 7 } }
 
 pub struct Encoder<W: Write> {
     output: W, pipeline: StreamingOrdered<Block>, level: u8, buffer: Vec<u8>, block_size: usize, content_hash: XxHash32, input_len: u64, output_len: u64,
@@ -126,21 +106,20 @@ impl<W: Write> Encoder<W> {
     pub fn new(mut output: W, options: EncodeOptions) -> Result<Self> {
         let options = options.validate()?;
         let level = options.level_or(1);
-        let block_size = selected_block_size(options.memory_limit)?;
-        let reservation = reservation(block_size);
-        let flg = 0x64_u8;
-        let bd = descriptor_code(block_size) << 4;
+        let (bd_code, block_size) = selected_block_size(options.memory_limit)?;
+        let pipeline = StreamingOrdered::new(options.resolved_threads(), options.memory_limit, reservation(block_size), "fbz-lz4-encode")?;
+        let flg = FLG_VERSION | FLG_BLOCK_INDEPENDENT | FLG_CONTENT_CHECKSUM;
+        let bd = bd_code << 4;
         let checksum = (xxhash32(&[flg, bd]) >> 8) as u8;
-        output.write_all(&FRAME_MAGIC.to_le_bytes())?;
-        output.write_all(&[flg, bd, checksum])?;
-        Ok(Self { output, pipeline: StreamingOrdered::new(options.resolved_threads(), options.memory_limit, reservation, "fbz-lz4-encode")?, level,
-            buffer: Vec::new(), block_size, content_hash: XxHash32::with_seed(0), input_len: 0, output_len: 7, blocks: 0 })
+        let [m0, m1, m2, m3] = FRAME_MAGIC.to_le_bytes();
+        output.write_all(&[m0, m1, m2, m3, flg, bd, checksum])?;
+        Ok(Self { output, pipeline, level, buffer: Vec::new(), block_size, content_hash: XxHash32::with_seed(0), input_len: 0, output_len: 7, blocks: 0 })
     }
 
     fn commit_next(&mut self) -> Result<()> {
         let block = self.pipeline.take_next()?;
         let mut size = block.bytes.len() as u32;
-        if block.stored { size |= 1 << 31; }
+        if block.stored { size |= UNCOMPRESSED_BIT; }
         self.output.write_all(&size.to_le_bytes())?;
         self.output.write_all(&block.bytes)?;
         self.input_len += block.input_len as u64;
@@ -183,10 +162,10 @@ impl<W: Write> Write for Encoder<W> {
             let take = bytes.len().min(self.block_size - self.buffer.len());
             self.buffer.extend_from_slice(&bytes[..take]);
             bytes = &bytes[take..];
-            if self.buffer.len() == self.block_size { self.submit_buffer(false).map_err(Error::into_io)?; }
+            if self.buffer.len() == self.block_size { self.submit_buffer(false)?; }
         }
         Ok(total)
     }
 
-    fn flush(&mut self) -> io::Result<()> { self.flush_blocks().map_err(Error::into_io)?; self.output.flush() }
+    fn flush(&mut self) -> io::Result<()> { self.flush_blocks()?; self.output.flush() }
 }

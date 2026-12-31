@@ -117,10 +117,11 @@ impl PyIndexedReader {
         let options = DecodeOptions { threads, memory_limit, ..DecodeOptions::default() };
         py.detach(|| {
             let source = source.open()?;
-            let index = index.map(|index| match index {
-                Input::Bytes(bytes) => Index::from_bytes(&bytes, source.as_slice()), Input::Path(path) => Index::load(path, source.as_slice())
-            }).transpose()?;
-            IndexedReader::from_source(source, index, options, cache_limit)
+            match index {
+                Some(Input::Bytes(bytes)) => { let index = Index::from_bytes(&bytes, source.as_slice())?; IndexedReader::from_index(source, index) }
+                Some(Input::Path(path)) => { let index = Index::load(path, source.as_slice())?; IndexedReader::from_index(source, index) }
+                None => IndexedReader::from_source(source, options),
+            }.map(|reader| reader.with_cache_limit(cache_limit))
         }).map(|reader| Self(Mutex::new(reader))).map_err(python_error)
     }
 

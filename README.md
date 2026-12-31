@@ -257,7 +257,7 @@ fn main() -> fbz::Result<()> {
 
 `compress` returns a `Vec<u8>`, while `Encoder<W>` implements `Write` for producers that generate data incrementally. `EncodeOptions` controls worker count, memory budget, and compression level. Gzip produces one standard member, LZ4 produces a standard independent-block frame, and bzip2 produces an ordinary `BZh1`–`BZh9` stream; none requires an fbz decoder.
 
-`zip::create_to_writer` creates stored/DEFLATE ZIP and Zip64 archives from an exact list of `zip::PathInput` entries. Directory entries store only the directory itself; callers must supply its selected descendants explicitly. For tar composition, feed a `gzip::Encoder`, `lz4::Encoder`, or `Bzip2Encoder` directly to a streaming `tar::Builder`, which is the same composition used by the CLI.
+`zip::create_to_writer` creates stored/DEFLATE ZIP and Zip64 archives from an exact list of `zip::PathInput` entries (directories store only themselves). `zip::archive_dir` walks a directory tree recursively with `zip::DirOptions` (`symlinks`, `skip_unreadable`). For tar composition, feed a `gzip::Encoder`, `lz4::Encoder`, or `Bzip2Encoder` directly to a streaming `tar::Builder`, which is the same composition used by the CLI.
 
 The in-repo gzip decoder is available separately so callers can choose explicitly:
 

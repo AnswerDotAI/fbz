@@ -1,7 +1,4 @@
-use io::ErrorKind;
-use std::io;
-
-use crate::{Error, Result};
+use crate::{Result, output::check_cancelled};
 use rayon::{ThreadPool, prelude::*};
 
 pub(crate) const BLOCK_MAGIC: u64 = 0x3141_5926_5359;
@@ -13,19 +10,19 @@ const SCAN_CHUNK: usize = 1 << 20;
 const BLOCK_PREFIX: [u8; 256] = prefix_table(BLOCK_MAGIC);
 
 pub(crate) fn scan_with_pool(data: &[u8], pool: &ThreadPool, mut cancelled: impl FnMut() -> bool) -> Result<Vec<u64>> {
-    let cancellation_error = || Error::Io(io::Error::new(ErrorKind::BrokenPipe, "output reader stopped reading"));
     let chunks = data.len().div_ceil(SCAN_CHUNK);
     let mut blocks = Vec::new();
     let wave = pool.current_num_threads().max(1);
     for first in (0..chunks).step_by(wave) {
-        if cancelled() { return Err(cancellation_error()); }
+        check_cancelled(cancelled())?;
         let end = first.saturating_add(wave).min(chunks);
         let partial: Vec<_> = pool.install(|| {
             (first..end).into_par_iter().map(|chunk| scan_block_markers(data, chunk * SCAN_CHUNK, ((chunk + 1) * SCAN_CHUNK).min(data.len()))).collect()
         });
         for mut chunk in partial { blocks.append(&mut chunk); }
     }
-    if cancelled() { Err(cancellation_error()) } else { Ok(blocks) }
+    check_cancelled(cancelled())?;
+    Ok(blocks)
 }
 
 fn scan_block_markers(data: &[u8], start: usize, end: usize) -> Vec<u64> {

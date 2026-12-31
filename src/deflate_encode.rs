@@ -72,13 +72,17 @@ const FIXED_DIST: ([u16; 30], [u8; 30]) = {
     (codes, [5; 30])
 };
 
-fn symbol_for(value: usize, bases: &[usize], extras: &[u8]) -> (usize, u32, u8) {
-    for index in (0..bases.len()).rev() { if value >= bases[index] { return (index, (value - bases[index]) as u32, extras[index]); } }
-    unreachable!()
-}
-
 #[derive(Clone, Copy)]
-enum Token { Literal(u8), Match { length: u16, distance: u16 } }
+enum Token { Literal(u8), Match { len_sym: u8, len_extra: u8, dist_sym: u8, dist_extra: u16 } }
+
+impl Token {
+    fn match_token(length: usize, distance: usize) -> Self {
+        let len_sym = LENGTH_BASE.partition_point(|&base| base <= length) - 1;
+        let dist_sym = DISTANCE_BASE.partition_point(|&base| base <= distance) - 1;
+        Self::Match { len_sym: len_sym as u8, len_extra: (length - LENGTH_BASE[len_sym]) as u8, dist_sym: dist_sym as u8,
+            dist_extra: (distance - DISTANCE_BASE[dist_sym]) as u16 }
+    }
+}
 
 fn chain_depth(level: u8) -> usize { match level { 1 => 4, 2 => 8, 3 => 16, 4 => 32, 5 => 48, 6 => 64, 7 => 96, 8 => 192, 9 => 384, _ => unreachable!() } }
 
@@ -111,7 +115,7 @@ fn tokenize(bytes: &[u8], prefix_len: usize, level: u8) -> Vec<Token> {
                     continue;
                 }
             }
-            tokens.push(Token::Match { length: length as u16, distance: distance as u16 });
+            tokens.push(Token::match_token(length, distance));
             let end = position + length;
             position += 1;
             while position < end {
@@ -141,14 +145,12 @@ fn huffman_codes(lengths: &[u8]) -> Vec<u16> {
 fn frequencies(tokens: &[Token]) -> ([u32; 286], [u32; 30]) {
     let mut literals = [0_u32; 286];
     let mut distances = [0_u32; 30];
-    for token in tokens {
-        match *token {
+    for &token in tokens {
+        match token {
             Token::Literal(byte) => literals[byte as usize] += 1,
-            Token::Match { length, distance } => {
-                let (length_symbol, _, _) = symbol_for(length as usize, &LENGTH_BASE, &LENGTH_EXTRA);
-                let (distance_symbol, _, _) = symbol_for(distance as usize, &DISTANCE_BASE, &DISTANCE_EXTRA);
-                literals[257 + length_symbol] += 1;
-                distances[distance_symbol] += 1;
+            Token::Match { len_sym, dist_sym, .. } => {
+                literals[257 + len_sym as usize] += 1;
+                distances[dist_sym as usize] += 1;
             }
         }
     }
@@ -171,13 +173,11 @@ fn write_tokens(mut output: BitWriter, tokens: &[Token], lit_codes: &[u16], lit_
     for &token in tokens {
         match token {
             Token::Literal(byte) => write_code(&mut output, byte as usize, lit_codes, lit_lengths),
-            Token::Match { length, distance } => {
-                let (length_symbol, length_extra, length_bits) = symbol_for(length as usize, &LENGTH_BASE, &LENGTH_EXTRA);
-                write_code(&mut output, 257 + length_symbol, lit_codes, lit_lengths);
-                output.write_bits(length_extra, length_bits);
-                let (distance_symbol, distance_extra, distance_bits) = symbol_for(distance as usize, &DISTANCE_BASE, &DISTANCE_EXTRA);
-                write_code(&mut output, distance_symbol, dist_codes, dist_lengths);
-                output.write_bits(distance_extra, distance_bits);
+            Token::Match { len_sym, len_extra, dist_sym, dist_extra } => {
+                write_code(&mut output, 257 + len_sym as usize, lit_codes, lit_lengths);
+                output.write_bits(u32::from(len_extra), LENGTH_EXTRA[len_sym as usize]);
+                write_code(&mut output, dist_sym as usize, dist_codes, dist_lengths);
+                output.write_bits(u32::from(dist_extra), DISTANCE_EXTRA[dist_sym as usize]);
             }
         }
     }
@@ -336,10 +336,10 @@ impl<W: Write> Write for Encoder<W> {
             let take = bytes.len().min(self.segment_size - used);
             self.buffer.extend_from_slice(&bytes[..take]);
             bytes = &bytes[take..];
-            if self.buffer.len() - self.prefix_len == self.segment_size { self.submit_buffer(true, false).map_err(Error::into_io)?; }
+            if self.buffer.len() - self.prefix_len == self.segment_size { self.submit_buffer(true, false)?; }
         }
         Ok(total)
     }
 
-    fn flush(&mut self) -> io::Result<()> { self.flush_segments(true).map_err(Error::into_io)?; self.output.flush() }
+    fn flush(&mut self) -> io::Result<()> { self.flush_segments(true)?; self.output.flush() }
 }
