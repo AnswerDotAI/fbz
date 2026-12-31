@@ -1,6 +1,10 @@
 use io::ErrorKind;
 use std::{cmp, io::{self, Read, Write}, sync::{Arc, atomic::{AtomicBool, Ordering}, mpsc::{Receiver, SyncSender, sync_channel}}};
 
+fn cancelled_error() -> io::Error { io::Error::new(ErrorKind::BrokenPipe, "output reader stopped reading") }
+
+pub(crate) fn check_cancelled(cancelled: bool) -> crate::Result<()> { if cancelled { Err(cancelled_error().into()) } else { Ok(()) } }
+
 /// Receives decoded bytes and can take ownership of decoder chunks.
 ///
 /// Implementations that cannot use ownership only need to implement `write_borrowed`. The default `write_owned_from` forwards the suffix.
@@ -51,7 +55,7 @@ impl PipeWriter {
     fn send(&self, bytes: Vec<u8>, offset: usize) -> io::Result<()> {
         let suffix = bytes.get(offset..).ok_or_else(|| io::Error::new(ErrorKind::InvalidInput, "owned chunk start exceeds its length"))?;
         if suffix.is_empty() { return Ok(()); }
-        self.sender.send(Chunk { bytes, offset }).map_err(|_| io::Error::new(ErrorKind::BrokenPipe, "output reader stopped reading"))
+        self.sender.send(Chunk { bytes, offset }).map_err(|_| cancelled_error())
     }
 }
 

@@ -55,49 +55,61 @@ pub fn decode_to_writer(data: &[u8], output: &mut impl Write, options: DecodeOpt
     decode_to_writer_with_progress(data, output, options, |_| {})
 }
 
+/// Validated stream and block layout of a decoded bzip2 input.
+#[cfg(feature = "index")]
+#[doc(hidden)]
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Bzip2Layout { pub decoded_len: u64, pub streams: Vec<StreamIndex>, pub blocks: Vec<BlockIndex> }
+
 /// Decode a complete bzip2 input, return its index, and report completed work.
 #[cfg(feature = "index")]
 pub fn decode_to_writer_with_progress(data: &[u8], output: &mut impl Write, options: DecodeOptions, progress: impl FnMut(DecodeProgress)) -> Result<Index> {
-    let (decoded_len, streams, blocks) = decode_layout_with_progress(data, output, options, progress)?;
-    Ok(Index::new(data, decoded_len, streams, blocks))
+    let layout = decode_layout_with_progress(data, output, options, progress)?;
+    Ok(Index::new(data, layout.decoded_len, layout.streams, layout.blocks))
 }
 
 /// Decode a complete bzip2 input and return its validated stream/block layout without hashing the source.
 #[cfg(feature = "index")]
 #[doc(hidden)]
-pub fn decode_layout_with_progress(
-    data: &[u8], output: &mut impl Write, options: DecodeOptions, progress: impl FnMut(DecodeProgress)) -> Result<(u64, Vec<StreamIndex>, Vec<BlockIndex>)> {
+pub fn decode_layout_with_progress(data: &[u8], output: &mut impl Write, options: DecodeOptions, progress: impl FnMut(DecodeProgress)) -> Result<Bzip2Layout> {
     decode(data, &mut WriterSink::new(output), options, progress)
 }
 
-#[cfg(feature = "index")] type Decoded = (u64, Vec<StreamIndex>, Vec<BlockIndex>);
+#[cfg(feature = "index")] type Decoded = Bzip2Layout;
 #[cfg(not(feature = "index"))] type Decoded = ();
 
 /// The first block follows the 32-bit header.
 const FIRST_BLOCK: u64 = 32;
 
-fn has_more_blocks(data: &[u8], bit: u64) -> bool {
-    Bits::at(data, bit).and_then(|mut bits| Ok((bits.magic()?, bits.position())))
-        .is_ok_and(|(magic, after_magic)| magic == BLOCK_MAGIC || (magic == END_MAGIC && after_magic.saturating_add(32).div_ceil(8) < data.len() as u64))
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum NextMarker { Block, NextStream, Stop }
+
+fn peek_next(data: &[u8], bit: u64) -> NextMarker {
+    let Ok(mut bits) = Bits::at(data, bit) else { return NextMarker::Stop };
+    match bits.magic() {
+        Ok(BLOCK_MAGIC) => NextMarker::Block, Ok(END_MAGIC) if bits.position().saturating_add(32).div_ceil(8) < data.len() as u64 => NextMarker::NextStream,
+        _ => NextMarker::Stop
+    }
 }
 
 fn decode(data: &[u8], output: &mut impl OutputSink, options: DecodeOptions, progress: impl FnMut(DecodeProgress)) -> Result<Decoded> {
     let options = options.validate()?;
     let first_level = parse_header(data, 0)?;
     let threads = options.resolved_threads();
-    if threads == 1 || !has_more_blocks(data, FIRST_BLOCK) {
+    let next = if threads == 1 { NextMarker::Stop } else { peek_next(data, FIRST_BLOCK) };
+    if next == NextMarker::Stop {
         let mut decoder = Decoder::default();
         return assemble(data, output, progress, |start, level| decoder.block(data, start, level));
     }
 
     // Emit the first block without waiting for a scan of the whole input.
     let mut first = None;
-    if Bits::at(data, FIRST_BLOCK).and_then(|mut bits| bits.magic()).ok() == Some(BLOCK_MAGIC) {
+    if next == NextMarker::Block {
         let mut block = Decoder::default().block(data, FIRST_BLOCK, first_level)?;
         let end_bit = block.end_bit;
         if !block.output.is_empty() { output.write_owned_from(mem::take(&mut block.output), 0)?; }
         first = Some(block);
-        if !has_more_blocks(data, end_bit) { return assemble(data, output, progress, |_, _| Ok(first.take().unwrap())); }
+        if peek_next(data, end_bit) == NextMarker::Stop { return assemble(data, output, progress, |_, _| Ok(first.take().unwrap())); }
     }
 
     // The scan can also match compressed data that only looks like a marker. `assemble` follows the real blocks and skips the rest.
@@ -153,7 +165,7 @@ fn assemble(
     output.flush()?;
     progress(DecodeProgress { compressed_bytes: data.len() as u64, decoded_bytes: decoded_len });
     #[cfg(feature = "index")]
-    return Ok((decoded_len, streams, blocks));
+    return Ok(Bzip2Layout { decoded_len, streams, blocks });
     #[cfg(not(feature = "index"))]
     Ok(())
 }

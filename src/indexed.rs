@@ -8,26 +8,33 @@ pub const DEFAULT_CACHE_LIMIT: usize = 64 * 1024 * 1024;
 pub struct IndexedReader { source: Source, index: Index, position: u64, cache: BlockCache, decoder: Decoder }
 
 impl IndexedReader {
-    pub fn open(path: impl AsRef<Path>, options: DecodeOptions) -> Result<Self> { Self::from_source(Source::open(path)?, None, options, DEFAULT_CACHE_LIMIT) }
+    pub fn open(path: impl AsRef<Path>, options: DecodeOptions) -> Result<Self> { Self::from_source(Source::open(path)?, options) }
 
-    pub fn open_with_index(path: impl AsRef<Path>, index_path: impl AsRef<Path>, cache_limit: usize) -> Result<Self> {
+    pub fn open_with_index(path: impl AsRef<Path>, index_path: impl AsRef<Path>) -> Result<Self> {
         let source = Source::open(path)?;
         let index = Index::load(index_path, source.as_slice())?;
-        Self::from_source(source, Some(index), DecodeOptions::default(), cache_limit)
+        Self::from_index(source, index)
     }
 
-    pub fn from_bytes(data: Vec<u8>, options: DecodeOptions) -> Result<Self> { Self::from_source(Source::from_bytes(data), None, options, DEFAULT_CACHE_LIMIT) }
+    pub fn from_bytes(data: Vec<u8>, options: DecodeOptions) -> Result<Self> { Self::from_source(Source::from_bytes(data), options) }
 
-    pub fn from_bytes_with_index(data: Vec<u8>, encoded_index: &[u8], cache_limit: usize) -> Result<Self> {
+    pub fn from_bytes_with_index(data: Vec<u8>, encoded_index: &[u8]) -> Result<Self> {
         let source = Source::from_bytes(data);
         let index = Index::from_bytes(encoded_index, source.as_slice())?;
-        Self::from_source(source, Some(index), DecodeOptions::default(), cache_limit)
+        Self::from_index(source, index)
     }
 
-    pub fn from_source(source: Source, index: Option<Index>, options: DecodeOptions, cache_limit: usize) -> Result<Self> {
-        let index = match index { Some(index) => index, None => build_index(source.as_slice(), options)? };
-        Ok(Self { source, index, position: 0, cache: BlockCache::new(cache_limit), decoder: Decoder::default() })
+    pub fn from_source(source: Source, options: DecodeOptions) -> Result<Self> {
+        let index = build_index(source.as_slice(), options)?;
+        Self::from_index(source, index)
     }
+
+    pub fn from_index(source: Source, index: Index) -> Result<Self> {
+        if index.source_len != source.as_slice().len() as u64 { return Err(Error::InvalidIndex("index source length does not match source".into())); }
+        Ok(Self { source, index, position: 0, cache: BlockCache::new(DEFAULT_CACHE_LIMIT), decoder: Decoder::default() })
+    }
+
+    pub fn with_cache_limit(mut self, limit: usize) -> Self { self.cache.set_limit(limit); self }
 
     pub fn index(&self) -> &Index { &self.index }
 
@@ -67,7 +74,7 @@ impl Read for IndexedReader {
         let requested = output.len();
         while !output.is_empty() && self.position < self.index.decoded_len {
             let number = self.block_number(self.position).ok_or_else(|| io::Error::new(ErrorKind::InvalidData, "index has a decoded gap"))?;
-            let count = self.read_block_part(number, output).map_err(Error::into_io)?;
+            let count = self.read_block_part(number, output)?;
             if count == 0 { return Err(io::Error::new(ErrorKind::InvalidData, "decoder made no progress")); }
             self.position += count as u64;
             output = &mut output[count..];
@@ -100,12 +107,21 @@ impl BlockCache {
         self.entries.get(&number)
     }
 
-    fn insert(&mut self, number: usize, data: Vec<u8>) {
-        if data.len() > self.limit { return; }
-        while self.bytes + data.len() > self.limit {
+    fn set_limit(&mut self, limit: usize) {
+        self.limit = limit;
+        self.evict_to(limit);
+    }
+
+    fn evict_to(&mut self, target: usize) {
+        while self.bytes > target {
             let Some(oldest) = self.order.pop_front() else { break };
             if let Some(removed) = self.entries.remove(&oldest) { self.bytes -= removed.len(); }
         }
+    }
+
+    fn insert(&mut self, number: usize, data: Vec<u8>) {
+        if data.len() > self.limit { return; }
+        self.evict_to(self.limit - data.len());
         self.bytes += data.len();
         self.order.push_back(number);
         self.entries.insert(number, data);

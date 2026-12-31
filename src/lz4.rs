@@ -1,19 +1,25 @@
 //! LZ4 frame and block compression/decompression implemented in safe Rust.
 
-use std::{borrow::Cow, hash::Hasher, io::{self, ErrorKind, Write}, ops::RangeInclusive};
+use std::{borrow::Cow, hash::Hasher, io::Write, ops::RangeInclusive};
 
 use rayon::{ThreadPool, prelude::*};
 #[cfg(feature = "serde")] use serde::{Serialize, Serializer};
 use twox_hash::XxHash32;
 
-use crate::{DecodeOptions, DecodeProgress, Error, OutputSink, Result, WriterSink, cursor::Cursor, history::extend_match, pipeline::thread_pool};
+use crate::{
+    DecodeOptions, DecodeProgress, Error, OutputSink, Result, WriterSink, cursor::Cursor, history::extend_match, output::check_cancelled, pipeline::thread_pool,
+};
 
 pub use crate::lz4_encode::{EncodeReport, Encoder};
 
 pub(crate) const FRAME_MAGIC: u32 = 0x184d_2204;
 const LEGACY_MAGIC: u32 = 0x184c_2102;
 pub(crate) const SKIPPABLE_MAGIC: RangeInclusive<u32> = 0x184d_2a50..=0x184d_2a5f;
-const UNCOMPRESSED_BIT: u32 = 1 << 31;
+pub(crate) const UNCOMPRESSED_BIT: u32 = 1 << 31;
+pub(crate) const FLG_VERSION: u8 = 0x40;
+pub(crate) const FLG_BLOCK_INDEPENDENT: u8 = 0x20;
+pub(crate) const FLG_CONTENT_CHECKSUM: u8 = 0x04;
+pub(crate) const BLOCK_MAX_SIZES: [(u8, usize); 4] = [(4, 64 * 1024), (5, 256 * 1024), (6, 1024 * 1024), (7, 4 * 1024 * 1024)];
 const WINDOW_SIZE: usize = 64 * 1024;
 const MIN_PARALLEL_INPUT: usize = 1024 * 1024;
 const AUTO_THREAD_LIMIT: usize = 4;
@@ -59,10 +65,6 @@ struct FrameHeader { max_block_size: usize, mode: BlockMode, block_checksums: bo
 
 fn invalid(message: impl Into<String>) -> Error { Error::InvalidLz4(message.into()) }
 
-fn check_output(output: &impl OutputSink) -> Result<()> {
-    if output.is_cancelled() { Err(Error::Io(io::Error::new(ErrorKind::BrokenPipe, "output reader stopped reading"))) } else { Ok(()) }
-}
-
 fn worker_threads(options: DecodeOptions) -> usize {
     let requested = options.resolved_threads();
     if options.threads == 0 { requested.min(AUTO_THREAD_LIMIT) } else { requested }
@@ -82,13 +84,12 @@ pub(crate) fn xxhash32(data: &[u8]) -> u32 {
 fn parse_frame_header(input: &mut Cursor<'_>) -> Result<FrameHeader> {
     let start = input.position;
     let [flg, bd] = input.array().ok_or_else(|| invalid("truncated frame descriptor"))?;
-    if flg & 0xc0 != 0x40 { return Err(invalid(format!("unsupported frame version bits {:02x}", flg & 0xc0))); }
+    if flg & 0xc0 != FLG_VERSION { return Err(invalid(format!("unsupported frame version bits {:02x}", flg & 0xc0))); }
     if flg & 0x02 != 0 || bd & 0x8f != 0 { return Err(invalid("reserved frame descriptor bits are set")); }
-    let mode = if flg & 0x20 != 0 { BlockMode::Independent } else { BlockMode::Linked };
-    let max_block_size = match (bd >> 4) & 0x07 {
-        4 => 64 * 1024, 5 => 256 * 1024, 6 => 1024 * 1024, 7 => 4 * 1024 * 1024,
-        value => return Err(invalid(format!("unsupported block maximum-size code {value}")))
-    };
+    let mode = if flg & FLG_BLOCK_INDEPENDENT != 0 { BlockMode::Independent } else { BlockMode::Linked };
+    let size_code = (bd >> 4) & 0x07;
+    let max_block_size = BLOCK_MAX_SIZES.iter().find_map(|&(code, size)| (code == size_code).then_some(size))
+        .ok_or_else(|| invalid(format!("unsupported block maximum-size code {size_code}")))?;
     let content_size = if flg & 0x08 != 0 { Some(input.u64().ok_or_else(|| invalid("truncated frame content size"))?) } else { None };
     if flg & 0x01 != 0 {
         let dictionary = read_u32(input, "dictionary ID")?;
@@ -97,7 +98,7 @@ fn parse_frame_header(input: &mut Cursor<'_>) -> Result<FrameHeader> {
     let checksum = (xxhash32(&input.data[start..input.position]) >> 8) as u8;
     let [expected] = input.array().ok_or_else(|| invalid("truncated frame header checksum"))?;
     if checksum != expected { return Err(invalid(format!("header checksum mismatch: expected {expected:02x}, decoded {checksum:02x}"))); }
-    Ok(FrameHeader { max_block_size, mode, block_checksums: flg & 0x10 != 0, content_checksum: flg & 0x04 != 0, content_size })
+    Ok(FrameHeader { max_block_size, mode, block_checksums: flg & 0x10 != 0, content_checksum: flg & FLG_CONTENT_CHECKSUM != 0, content_size })
 }
 
 fn next_block(input: &mut Cursor<'_>, frame: &FrameHeader) -> Result<Option<BlockLayout>> {
@@ -197,7 +198,7 @@ fn decode_frame<S: OutputSink, P: FnMut(DecodeProgress)>(
     let mut blocks = Vec::new();
     let mut end = None;
     while end.is_none() {
-        check_output(committer.output)?;
+        check_cancelled(committer.output.is_cancelled())?;
         blocks.clear();
         let mut work = 0;
         while end.is_none() && blocks.len() < MAX_BATCH_BLOCKS && (blocks.len() < threads || threads > 1 && work < MIN_PARALLEL_INPUT) {
@@ -262,7 +263,7 @@ pub(crate) fn decompress_to_sink_with_progress<S: OutputSink, P: FnMut(DecodePro
     let mut input = Cursor { data, position: 0 };
     let mut pool = None;
     while !input.rest().is_empty() {
-        check_output(committer.output)?;
+        check_cancelled(committer.output.is_cancelled())?;
         let start = input.position;
         let magic = read_u32(&mut input, "frame magic")?;
         if SKIPPABLE_MAGIC.contains(&magic) {

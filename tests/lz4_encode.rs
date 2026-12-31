@@ -28,6 +28,8 @@ fn lz4_encoder_roundtrips_with_fbz_and_lz4_flex() {
 
 #[test]
 fn lz4_encoder_accepts_incremental_writes_and_low_memory() {
+    let mut bad = Vec::new();
+    assert!(lz4::Encoder::new(&mut bad, EncodeOptions { threads: 1, memory_limit: 1024, level: Some(1) }).is_err() && bad.is_empty());
     let input: Vec<_> = (0..1_000_000).map(|index| (index % 251) as u8).collect();
     let mut encoded = Vec::new();
     let mut encoder = lz4::Encoder::new(&mut encoded, EncodeOptions { threads: 4, memory_limit: 2 * 1024 * 1024, level: Some(3) }).unwrap();
@@ -36,4 +38,6 @@ fn lz4_encoder_accepts_incremental_writes_and_low_memory() {
     let (_, report) = encoder.finish().unwrap();
     assert_eq!(report.input_len, input.len() as u64);
     assert_eq!(lz4::decompress(&encoded, DecodeOptions::default()).unwrap(), input);
+    let high = compress(&input[..100_000], EncodeFormat::Lz4, EncodeOptions { level: Some(8), ..EncodeOptions::default() }).unwrap();
+    assert_eq!(lz4::decompress(&high, DecodeOptions::default()).unwrap(), &input[..100_000]);
 }

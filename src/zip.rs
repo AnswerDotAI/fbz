@@ -28,6 +28,18 @@ struct Entry { source: PathBuf, name: String, kind: Kind, size: u64, mode: u32, 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct EncodeReport { pub entries: usize, pub input_len: u64, pub output_len: u64 }
 
+/// Controls how [`archive_dir`] walks a directory tree.
+#[derive(Clone, Copy, Debug)]
+pub struct DirOptions {
+    pub encode: EncodeOptions,
+    /// Store symbolic links as ZIP symlink entries; when false, symlinks are skipped.
+    pub symlinks: bool,
+    /// Skip unreadable descendant entries and unsupported special files; root errors still fail.
+    pub skip_unreadable: bool,
+}
+
+impl Default for DirOptions { fn default() -> Self { Self { encode: EncodeOptions::default(), symlinks: true, skip_unreadable: false } } }
+
 fn invalid(message: impl Into<String>) -> Error { Error::InvalidZip(message.into()) }
 
 #[cfg(unix)]
@@ -240,4 +252,44 @@ pub fn create_to_writer<W: Write + ?Sized>(inputs: &[PathInput], output: &mut W,
     finish_archive(&mut output, &records)?;
     let input_len = records.iter().map(|record| record.uncompressed).sum();
     Ok(EncodeReport { entries: records.len(), input_len, output_len: output.position })
+}
+
+fn allow_denied<T>(res: io::Result<T>, skip: bool) -> io::Result<Option<T>> {
+    match res { Ok(v) => Ok(Some(v)), Err(e) if skip && e.kind() == io::ErrorKind::PermissionDenied => Ok(None), Err(e) => Err(e) }
+}
+
+fn dir_root_name(folder: &Path) -> Result<PathBuf> {
+    folder.file_name().map(PathBuf::from).or_else(|| fs::canonicalize(folder).ok()?.file_name().map(PathBuf::from))
+        .ok_or_else(|| invalid(format!("cannot derive archive root for {}", folder.display())))
+}
+
+fn walk_dir(dir: &Path, archive_dir: &Path, is_root: bool, options: DirOptions, out: &mut Vec<PathInput>) -> Result<()> {
+    let Some(entries) = allow_denied(fs::read_dir(dir), !is_root && options.skip_unreadable)? else { return Ok(()) };
+    out.push(PathInput { source: dir.to_path_buf(), archive_path: archive_dir.to_path_buf() });
+    for entry in entries {
+        let Some(entry) = allow_denied(entry, options.skip_unreadable)? else { continue };
+        let (path, archive_path) = (entry.path(), archive_dir.join(entry.file_name()));
+        let Some(meta) = allow_denied(fs::symlink_metadata(&path), options.skip_unreadable)? else { continue };
+        let kind = meta.file_type();
+        if kind.is_dir() { walk_dir(&path, &archive_path, false, options, out)?; continue; }
+        let keep = if kind.is_file() { !options.skip_unreadable || allow_denied(File::open(&path), true)?.is_some() }
+        else if kind.is_symlink() {
+            options.symlinks && (!options.skip_unreadable || allow_denied(fs::read_link(&path), true)?.is_some())
+        } else if options.skip_unreadable { false }
+        else { return Err(invalid(format!("unsupported filesystem entry {}", path.display()))); };
+        if keep { out.push(PathInput { source: path, archive_path }); }
+    }
+    Ok(())
+}
+
+/// Recursively archive `folder` into an in-memory ZIP byte vector.
+pub fn archive_dir(folder: impl AsRef<Path>, options: DirOptions) -> Result<Vec<u8>> {
+    options.encode.validate()?;
+    let folder = folder.as_ref();
+    let root = if fs::symlink_metadata(folder)?.file_type().is_symlink() { fs::canonicalize(folder)? } else { folder.to_path_buf() };
+    let mut inputs = Vec::new();
+    walk_dir(&root, &dir_root_name(folder)?, true, options, &mut inputs)?;
+    let mut output = Vec::new();
+    create_to_writer(&inputs, &mut output, options.encode)?;
+    Ok(output)
 }

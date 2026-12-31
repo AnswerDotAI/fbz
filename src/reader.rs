@@ -59,7 +59,7 @@ impl Reader {
         self.result.take();
         let joined = self.join_worker();
         match result {
-            Err(error) => Err(self.fail(error.into_io())),
+            Err(error) => Err(self.fail(error.into())),
             Ok(()) => match joined { Ok(()) => { self.state = State::Eof; Ok(()) } Err(error) => Err(self.fail(error)) },
         }
     }

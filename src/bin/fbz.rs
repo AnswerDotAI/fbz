@@ -12,7 +12,7 @@ use std::{fs, io::{self, IsTerminal, Read, Write}, path::{Path, PathBuf}, proces
 
 use clap::{Args, CommandFactory, Parser, Subcommand, ValueEnum};
 use fbz::{
-    DecodeOptions, DecodeProgress, EncodeOptions, EncodeProgress, Error, Format, Index, OutputSink, Source, StreamIndex, WriterSink,
+    Bzip2Layout, DecodeOptions, DecodeProgress, EncodeOptions, EncodeProgress, Error, Format, Index, OutputSink, Source, StreamIndex, WriterSink,
     decode_layout_with_progress, decode_stream_to_sink_with_progress, decode_to_writer_with_progress, gzip, lz4,
 };
 use serde::Serialize;
@@ -331,8 +331,8 @@ fn run_list(cli: &ListArgs, options: DecodeOptions, quiet: bool) -> Result<()> {
     let multiple = cli.inputs.len() > 1;
     let mut values = Vec::new();
     for input in &cli.inputs {
-        let label = multiple.then_some(input);
-        if let Some(value) = DecodeInput::open(input, options, cli.max_output, quiet)?.list(input, label, cli.json)? { values.push(value); }
+        let listing = DecodeInput::open(input, options, cli.max_output, quiet)?.inspect(cli.json)?;
+        if cli.json { values.push(listing.to_json(input)); } else { listing.print(multiple.then_some(input)); }
     }
     if cli.json {
         let value = if values.len() == 1 { values.pop().unwrap() } else { Value::Array(values) };
@@ -342,8 +342,25 @@ fn run_list(cli: &ListArgs, options: DecodeOptions, quiet: bool) -> Result<()> {
     Ok(())
 }
 
-fn emit_listing<T: Serialize>(input: &str, label: Option<&String>, json: bool, format: &str, report: &T, print: fn(Option<&String>, &T)) -> Option<Value> {
-    if json { Some(listing(input, format, report)) } else { print(label, report); None }
+enum Listing { Bzip2Index(Index), Bzip2 { source_len: u64, layout: Bzip2Layout }, Gzip(gzip::Report), Lz4(lz4::Report), Zip(zip_extract::Report) }
+
+impl Listing {
+    fn print(&self, label: Option<&String>) {
+        match self {
+            Self::Bzip2Index(index) => print_bzip2_report(label, index.source_len, index.decoded_len, &index.streams, index.blocks.len()),
+            Self::Bzip2 { source_len, layout } => print_bzip2_report(label, *source_len, layout.decoded_len, &layout.streams, layout.blocks.len()),
+            Self::Gzip(report) => print_gzip_report(label, report), Self::Lz4(report) => print_lz4_report(label, report),
+            Self::Zip(report) => print_zip_report(label, report)
+        }
+    }
+
+    fn to_json(&self, input: &str) -> Value {
+        match self {
+            Self::Bzip2Index(index) => listing_json(input, "bzip2", index), Self::Bzip2 { .. } => unreachable!("JSON listing requires bzip2 index hash"),
+            Self::Gzip(report) => listing_json(input, "gzip", report), Self::Lz4(report) => listing_json(input, "lz4", report),
+            Self::Zip(report) => listing_json(input, "zip", report)
+        }
+    }
 }
 
 struct DecodeInput { source: Source, format: Format, options: DecodeOptions, max_output: Option<usize>, display: ProgressDisplay }
@@ -383,24 +400,16 @@ impl DecodeInput {
         decode_to_writer_with_progress(self.source.as_slice(), &mut sink, self.options, |p| self.display.update(p))
     }
 
-    fn list(&mut self, input: &str, label: Option<&String>, json: bool) -> Result<Option<Value>> {
-        if self.format == Format::Bzip2 && json { return Ok(Some(listing(input, "bzip2", &self.index()?))); }
+    fn inspect(&mut self, include_hash: bool) -> Result<Listing> {
+        if self.format == Format::Bzip2 && include_hash { return Ok(Listing::Bzip2Index(self.index()?)); }
         let data = self.source.as_slice();
         let mut sink = LimitedOutput::new(io::sink(), self.max_output);
         let progress = |p| self.display.update(p);
         Ok(match self.format {
-            Format::Bzip2 => {
-                let (decoded, streams, blocks) = decode_layout_with_progress(data, &mut sink, self.options, progress)?;
-                print_bzip2_report(label, data.len() as u64, decoded, &streams, blocks.len());
-                None
-            }
-            Format::Gzip => {
-                emit_listing(input, label, json, "gzip", &gzip::decompress_to_writer_with_progress(data, &mut sink, self.options, progress)?, print_gzip_report)
-            }
-            Format::Lz4 => {
-                emit_listing(input, label, json, "lz4", &lz4::decompress_to_writer_with_progress(data, &mut sink, self.options, progress)?, print_lz4_report)
-            }
-            Format::Zip => emit_listing(input, label, json, "zip", &zip_extract::validate(data, self.options, self.max_output, progress)?, print_zip_report),
+            Format::Bzip2 => Listing::Bzip2 { source_len: data.len() as u64, layout: decode_layout_with_progress(data, &mut sink, self.options, progress)? },
+            Format::Gzip => Listing::Gzip(gzip::decompress_to_writer_with_progress(data, &mut sink, self.options, progress)?),
+            Format::Lz4 => Listing::Lz4(lz4::decompress_to_writer_with_progress(data, &mut sink, self.options, progress)?),
+            Format::Zip => Listing::Zip(zip_extract::validate(data, self.options, self.max_output, progress)?),
         })
     }
 }
@@ -468,10 +477,6 @@ impl ProgressDisplay {
         let compressed = progress.compressed_bytes.min(self.total);
         let ratio = if compressed == 0 { 0.0 } else { progress.decoded_bytes as f64 / compressed as f64 };
         self.render(compressed, compressed, progress.decoded_bytes, progress.decoded_bytes, ratio);
-        if compressed == self.total {
-            self.finish();
-            self.enabled = false;
-        }
     }
 
     fn update_encode(&mut self, progress: EncodeProgress) {
@@ -497,16 +502,9 @@ impl ProgressDisplay {
         self.last_draw = Instant::now();
         self.drawn = true;
     }
-
-    fn finish(&mut self) {
-        if self.drawn {
-            let _ = writeln!(self.stderr);
-            self.drawn = false;
-        }
-    }
 }
 
-impl Drop for ProgressDisplay { fn drop(&mut self) { self.finish(); } }
+impl Drop for ProgressDisplay { fn drop(&mut self) { if self.drawn { let _ = writeln!(self.stderr); } } }
 
 fn same_file(a: &Path, b: &Path) -> bool {
     #[cfg(unix)]
@@ -620,7 +618,7 @@ fn print_zip_report(input: Option<&String>, report: &zip_extract::Report) {
 }
 
 /// `report` as JSON, with its input, its format, and each item's position in its list.
-fn listing(input: &str, format: &str, report: &impl Serialize) -> Value {
+fn listing_json(input: &str, format: &str, report: &impl Serialize) -> Value {
     let mut value = json!(report);
     for list in value.as_object_mut().unwrap().values_mut().filter_map(Value::as_array_mut) {
         for (number, item) in list.iter_mut().enumerate() { item["number"] = number.into(); }
