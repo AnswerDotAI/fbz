@@ -31,6 +31,7 @@ impl IndexedReader {
 
     pub fn from_index(source: Source, index: Index) -> Result<Self> {
         if index.source_len != source.as_slice().len() as u64 { return Err(Error::InvalidIndex("index source length does not match source".into())); }
+        index.validate()?;
         Ok(Self { source, index, position: 0, cache: BlockCache::new(DEFAULT_CACHE_LIMIT), decoder: Decoder::default() })
     }
 

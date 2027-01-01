@@ -12,8 +12,8 @@ use std::{fs, io::{self, IsTerminal, Read, Write}, path::{Path, PathBuf}, proces
 
 use clap::{Args, CommandFactory, Parser, Subcommand, ValueEnum};
 use fbz::{
-    Bzip2Layout, DecodeOptions, DecodeProgress, EncodeOptions, EncodeProgress, Error, Format, Index, OutputSink, Source, StreamIndex, WriterSink,
-    decode_layout_with_progress, decode_stream_to_sink_with_progress, decode_to_writer_with_progress, gzip, lz4,
+    Bzip2Report, DecodeOptions, DecodeProgress, EncodeOptions, EncodeProgress, Error, Format, Index, OutputSink, Source, WriterSink,
+    decode_bzip2_to_writer_with_progress, decode_stream_to_sink_with_progress, decode_to_writer_with_progress, gzip, lz4,
 };
 use serde::Serialize;
 use serde_json::{Value, json};
@@ -331,7 +331,7 @@ fn run_list(cli: &ListArgs, options: DecodeOptions, quiet: bool) -> Result<()> {
     let multiple = cli.inputs.len() > 1;
     let mut values = Vec::new();
     for input in &cli.inputs {
-        let listing = DecodeInput::open(input, options, cli.max_output, quiet)?.inspect(cli.json)?;
+        let listing = DecodeInput::open(input, options, cli.max_output, quiet)?.inspect()?;
         if cli.json { values.push(listing.to_json(input)); } else { listing.print(multiple.then_some(input)); }
     }
     if cli.json {
@@ -342,23 +342,20 @@ fn run_list(cli: &ListArgs, options: DecodeOptions, quiet: bool) -> Result<()> {
     Ok(())
 }
 
-enum Listing { Bzip2Index(Index), Bzip2 { source_len: u64, layout: Bzip2Layout }, Gzip(gzip::Report), Lz4(lz4::Report), Zip(zip_extract::Report) }
+enum Listing { Bzip2(Bzip2Report), Gzip(gzip::Report), Lz4(lz4::Report), Zip(zip_extract::Report) }
 
 impl Listing {
     fn print(&self, label: Option<&String>) {
         match self {
-            Self::Bzip2Index(index) => print_bzip2_report(label, index.source_len, index.decoded_len, &index.streams, index.blocks.len()),
-            Self::Bzip2 { source_len, layout } => print_bzip2_report(label, *source_len, layout.decoded_len, &layout.streams, layout.blocks.len()),
-            Self::Gzip(report) => print_gzip_report(label, report), Self::Lz4(report) => print_lz4_report(label, report),
-            Self::Zip(report) => print_zip_report(label, report)
+            Self::Bzip2(report) => print_bzip2_report(label, report), Self::Gzip(report) => print_gzip_report(label, report),
+            Self::Lz4(report) => print_lz4_report(label, report), Self::Zip(report) => print_zip_report(label, report)
         }
     }
 
     fn to_json(&self, input: &str) -> Value {
         match self {
-            Self::Bzip2Index(index) => listing_json(input, "bzip2", index), Self::Bzip2 { .. } => unreachable!("JSON listing requires bzip2 index hash"),
-            Self::Gzip(report) => listing_json(input, "gzip", report), Self::Lz4(report) => listing_json(input, "lz4", report),
-            Self::Zip(report) => listing_json(input, "zip", report)
+            Self::Bzip2(report) => listing_json(input, "bzip2", report), Self::Gzip(report) => listing_json(input, "gzip", report),
+            Self::Lz4(report) => listing_json(input, "lz4", report), Self::Zip(report) => listing_json(input, "zip", report)
         }
     }
 }
@@ -400,13 +397,12 @@ impl DecodeInput {
         decode_to_writer_with_progress(self.source.as_slice(), &mut sink, self.options, |p| self.display.update(p))
     }
 
-    fn inspect(&mut self, include_hash: bool) -> Result<Listing> {
-        if self.format == Format::Bzip2 && include_hash { return Ok(Listing::Bzip2Index(self.index()?)); }
+    fn inspect(&mut self) -> Result<Listing> {
         let data = self.source.as_slice();
         let mut sink = LimitedOutput::new(io::sink(), self.max_output);
         let progress = |p| self.display.update(p);
         Ok(match self.format {
-            Format::Bzip2 => Listing::Bzip2 { source_len: data.len() as u64, layout: decode_layout_with_progress(data, &mut sink, self.options, progress)? },
+            Format::Bzip2 => Listing::Bzip2(decode_bzip2_to_writer_with_progress(data, &mut sink, self.options, progress)?),
             Format::Gzip => Listing::Gzip(gzip::decompress_to_writer_with_progress(data, &mut sink, self.options, progress)?),
             Format::Lz4 => Listing::Lz4(lz4::decompress_to_writer_with_progress(data, &mut sink, self.options, progress)?),
             Format::Zip => Listing::Zip(zip_extract::validate(data, self.options, self.max_output, progress)?),
@@ -567,11 +563,11 @@ fn print_header(input: Option<&String>, format: Option<&str>, source_len: u64, d
     println!("compressed_bytes\t{source_len}\ndecoded_bytes\t{decoded_len}");
 }
 
-fn print_bzip2_report(input: Option<&String>, source_len: u64, decoded_len: u64, streams: &[StreamIndex], blocks: usize) {
-    print_header(input, None, source_len, decoded_len);
-    println!("streams\t{}", streams.len());
-    println!("blocks\t{blocks}");
-    for (number, stream) in streams.iter().enumerate() {
+fn print_bzip2_report(input: Option<&String>, report: &Bzip2Report) {
+    print_header(input, None, report.source_len, report.decoded_len);
+    println!("streams\t{}", report.streams.len());
+    println!("blocks\t{}", report.blocks.len());
+    for (number, stream) in report.streams.iter().enumerate() {
         println!(
             "stream\t{number}\theader={}\tlevel={}\tblocks={}\tdecoded={}",
             stream.compressed_header_byte, stream.block_size_100k, stream.block_count, stream.decoded_len
@@ -585,12 +581,12 @@ fn print_gzip_report(input: Option<&String>, report: &gzip::Report) {
     println!("blocks\t{}", report.blocks.len());
     println!("speculative_chunks\t{}", report.speculative_chunks);
     println!("fallback_chunks\t{}", report.fallback_chunks);
-    let mut blocks = report.blocks.iter().peekable();
     for (number, member) in report.members.iter().enumerate() {
-        let mut count = 0;
-        while blocks.next_if(|b| b.member as usize == number).is_some() { count += 1; }
         let name = member.name.as_deref().map(String::from_utf8_lossy).unwrap_or_default();
-        println!("member\t{number}\tblocks={}\tdecoded={}\tmtime={}\tos={}\tname={name}", count, member.decoded_len, member.mtime, member.operating_system);
+        println!(
+            "member\t{number}\tblocks={}\tdecoded={}\tmtime={}\tos={}\tname={name}",
+            member.block_count, member.decoded_len, member.mtime, member.operating_system
+        );
     }
 }
 

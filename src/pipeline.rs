@@ -147,15 +147,14 @@ fn run_pipeline<T: Sync, W: Default, O: Send, S: Send, Q: Send, R>(
     let budget = Budget::<S>::new(limits.memory, limits.active);
     let (primary_tx, primary_rx) = mpsc::channel();
     let (stage_tx, stage_rx) = mpsc::channel();
-    let work_loop = &|primary_tx: &mpsc::Sender<Message<O>>, stage_tx: &mpsc::Sender<(usize, Q)>| {
+    let work_loop = &|primary_tx: &mpsc::Sender<Message<O>>, stage_tx: &mpsc::Sender<Message<Q>>| {
         let _guard = CancelOnPanic(&budget);
         let mut state = W::default();
         while let Some(work) = budget.next_work(jobs, execute_stage.is_some()) {
             match work {
                 Work::Stage((key, retained, payload)) => {
                     let value = execute_stage.as_ref().unwrap()(payload);
-                    budget.retire(retained);
-                    if stage_tx.send((key, value)).is_err() { return; }
+                    if stage_tx.send((key, (retained, value))).is_err() { budget.retire(retained); return; }
                 }
                 Work::Primary(index) => {
                     let job = &jobs[index];
@@ -199,7 +198,9 @@ pub(crate) fn run_ordered<T: Sync, S: Default, O: Send, R>(
 
 pub(crate) struct Lease { retained: usize }
 
-pub(crate) struct StagedResults<'a, O, S, Q> { primary: OrderedResults<'a, O, S>, stage_receiver: mpsc::Receiver<(usize, Q)>, stage_ready: HashMap<usize, Q> }
+pub(crate) struct StagedResults<'a, O, S, Q> {
+    primary: OrderedResults<'a, O, S>, stage_receiver: mpsc::Receiver<Message<Q>>, stage_ready: HashMap<usize, (usize, Q)>
+}
 
 impl<'a, O, S, Q> StagedResults<'a, O, S, Q> {
     pub fn take_primary(&mut self, key: usize) -> Result<(Lease, O)> { let (retained, value) = self.primary.receive(key)?; Ok((Lease { retained }, value)) }
@@ -211,7 +212,9 @@ impl<'a, O, S, Q> StagedResults<'a, O, S, Q> {
     pub fn submit(&self, key: usize, lease: Lease, payload: S) -> Result<()> { self.primary.budget.push_stage(key, lease.retained, payload) }
 
     pub fn take_stage(&mut self, key: usize) -> Result<Q> {
-        recv_ordered(key, &mut self.stage_ready, &self.stage_receiver, "parallel staged worker stopped early", |_, value| Some(value))
+        let (retained, value) = recv_ordered(key, &mut self.stage_ready, &self.stage_receiver, "parallel staged worker stopped early", |_, value| Some(value))?;
+        self.primary.budget.retire(retained);
+        Ok(value)
     }
 }
 

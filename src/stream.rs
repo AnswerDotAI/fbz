@@ -1,6 +1,36 @@
-use std::{io::Write, path::Path};
+use std::{io::Write, path::Path, thread};
 
-use crate::{DecodeOptions, DecodeProgress, Error, OutputSink, Result, WriterSink, cursor::Cursor, gzip, lz4};
+use crate::{Error, MAX_DECODED_BLOCK, OutputSink, Result, WriterSink, cursor::Cursor, gzip, lz4};
+
+pub const DEFAULT_MEMORY_LIMIT: usize = 1024 * 1024 * 1024;
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct DecodeProgress { pub compressed_bytes: u64, pub decoded_bytes: u64 }
+
+#[derive(Clone, Copy, Debug)]
+pub struct DecodeOptions {
+    /// Compression format, or automatic magic/filename detection.
+    pub format: DecodeFormat,
+    /// Zero selects the process's available parallelism.
+    pub threads: usize,
+    /// Maximum decoded bytes reserved for in-flight and completed speculative blocks.
+    pub memory_limit: usize,
+}
+
+impl Default for DecodeOptions { fn default() -> Self { Self { format: DecodeFormat::Auto, threads: 0, memory_limit: DEFAULT_MEMORY_LIMIT } } }
+
+impl DecodeOptions {
+    pub fn resolved_threads(self) -> usize { if self.threads != 0 { self.threads } else { thread::available_parallelism().map(usize::from).unwrap_or(1) } }
+
+    pub(crate) fn auto_threads(self, limit: usize) -> usize { if self.threads == 0 { self.resolved_threads().min(limit) } else { self.threads } }
+
+    pub(crate) fn validate(self) -> Result<Self> {
+        if self.memory_limit < MAX_DECODED_BLOCK {
+            return Err(Error::InvalidConfiguration(format!("memory limit must be at least {MAX_DECODED_BLOCK} bytes")));
+        }
+        Ok(self)
+    }
+}
 
 /// A byte-stream compression format accepted by the unified decoders.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
@@ -66,8 +96,8 @@ pub fn decode_stream_to_sink_with_progress(
     format: Format, data: &[u8], output: &mut impl OutputSink, options: DecodeOptions, progress: impl FnMut(DecodeProgress)) -> Result<()> {
     match format {
         Format::Bzip2 => crate::decode::decompress_to_sink_with_progress(data, output, options, progress),
-        Format::Gzip => gzip::decompress_to_sink_with_progress(data, output, options, progress).map(|_| ()),
-        Format::Lz4 => lz4::decompress_to_sink_with_progress(data, output, options, progress).map(|_| ()),
+        Format::Gzip => gzip::decompress_to_sink_with_progress(data, output, options, progress).map(drop),
+        Format::Lz4 => lz4::decompress_to_sink_with_progress(data, output, options, progress).map(drop),
         Format::Zip => Err(Error::UnsupportedFormat("ZIP archives do not have one decoded byte stream".into())),
     }
 }

@@ -127,8 +127,8 @@ impl Huffman {
 #[derive(Default)]
 pub(crate) struct Decoder { tt: Vec<u32> }
 
-/// `encoded_len` is the size that a stream's level limits, before the final run-length decoding. `decoded_len` stays the same when something takes `output`.
-pub(crate) struct DecodedBlock { pub output: Vec<u8>, pub decoded_len: u64, pub encoded_len: usize, pub crc: u32, pub end_bit: u64 }
+/// `encoded_len` is the size that a stream's level limits, before the final run-length decoding.
+pub(crate) struct DecodedBlock { pub output: Vec<u8>, pub encoded_len: usize, pub crc: u32, pub end_bit: u64 }
 
 impl Decoder {
     /// Decode and check the block whose magic starts at `start_bit`.
@@ -142,7 +142,7 @@ impl Decoder {
         if origin >= self.tt.len() { return Err(decode_error(start_bit, DecodeError::InvalidBlock)); }
         let output = self.unsort(origin);
         if bz2_crc32(&output) != crc { return Err(decode_error(start_bit, DecodeError::CrcMismatch)); }
-        Ok(DecodedBlock { decoded_len: output.len() as u64, output, encoded_len: self.tt.len(), crc, end_bit: bits.position() })
+        Ok(DecodedBlock { output, encoded_len: self.tt.len(), crc, end_bit: bits.position() })
     }
 
     /// Decode and check one block bounded by exact start/end markers, reusing working memory.
@@ -156,9 +156,10 @@ impl Decoder {
     /// Undo the Huffman, zero-run and move-to-front coding, leaving one byte of the sorted block in each `tt` entry.
     fn read_symbols(&mut self, bits: &mut Bits<'_>, block_size: usize) -> Result<()> {
         let mut recent = read_alphabet(bits)?;
+        if recent.is_empty() { return Err(decode_error(bits.position(), DecodeError::InvalidHuffman)); }
         let end_symbol = recent.len() + 1;
         let table_count = bits.read(3)? as u8;
-        if recent.is_empty() || !(2..=6).contains(&table_count) { return Err(decode_error(bits.position(), DecodeError::InvalidHuffman)); }
+        if !(2..=6).contains(&table_count) { return Err(decode_error(bits.position(), DecodeError::InvalidHuffman)); }
         let selectors = read_selectors(bits, table_count)?;
         let tables = (0..table_count).map(|_| read_table(bits, end_symbol + 1)).collect::<Result<Vec<_>>>()?;
 
@@ -173,11 +174,10 @@ impl Decoder {
                     // Symbols 0 and 1 are the digits 1 and 2 of a base 2 run length, lowest first.
                     run += (symbol + 1) * unit;
                     unit *= 2;
-                    if run > block_size { return Err(decode_error(bits.position(), DecodeError::BlockOverflow)); }
+                    if run > block_size - self.tt.len() { return Err(decode_error(bits.position(), DecodeError::BlockOverflow)); }
                     continue;
                 }
                 if run != 0 {
-                    if self.tt.len() + run > block_size { return Err(decode_error(bits.position(), DecodeError::BlockOverflow)); }
                     self.tt.resize(self.tt.len() + run, u32::from(recent[0]));
                     (run, unit) = (0, 1);
                 }

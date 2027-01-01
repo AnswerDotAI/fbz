@@ -77,7 +77,7 @@ fn entry(input: &PathInput) -> Result<Entry> {
     else if metadata.is_dir() { Kind::Directory }
     else if metadata.is_file() { Kind::File }
     else { return Err(invalid(format!("unsupported filesystem entry {}", source.display()))); };
-    let size = match kind { Kind::File => metadata.len(), Kind::Symlink => symlink_bytes(source)?.len() as u64, Kind::Directory => 0 };
+    let size = if kind == Kind::File { metadata.len() } else { 0 };
     Ok(Entry { source: source.to_path_buf(), name: zip_name(archive_path, kind == Kind::Directory)?, kind, size, mode: mode(&metadata),
         modified: modified(&metadata) })
 }

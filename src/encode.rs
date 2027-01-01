@@ -1,6 +1,6 @@
 use std::{cell::Cell, io::{self, Read, Write}, rc::Rc, thread};
 
-use crate::{Bzip2Encoder, Error, Result, decode::DEFAULT_MEMORY_LIMIT, gzip, lz4};
+use crate::{Bzip2Encoder, DEFAULT_MEMORY_LIMIT, Error, Result, gzip, lz4};
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum EncodeFormat { Bzip2, Gzip, Lz4 }

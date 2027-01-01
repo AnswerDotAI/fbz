@@ -14,6 +14,8 @@ impl<'a> Cursor<'a> {
 
     pub fn array<const N: usize>(&mut self) -> Option<[u8; N]> { self.bytes(N)?.try_into().ok() }
 
+    pub fn u8(&mut self) -> Option<u8> { self.array().map(|[byte]| byte) }
+
     pub fn u16(&mut self) -> Option<u16> { self.array().map(u16::from_le_bytes) }
 
     pub fn u32(&mut self) -> Option<u32> { self.array().map(u32::from_le_bytes) }
