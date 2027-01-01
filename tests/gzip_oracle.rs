@@ -82,6 +82,9 @@ fn parallel_dynamic_gzip_matches_oracle() {
     assert!(report.fallback_chunks > 0);
     assert_eq!(report.members.len(), 2);
     assert_eq!(decoded, plain);
+    // Tight memory_limit exercises staged budget backpressure without deadlocking.
+    let tight = DecodeOptions { threads: 4, memory_limit: fbz::MAX_DECODED_BLOCK, ..DecodeOptions::default() };
+    assert_eq!(gzip::decompress(&encoded, tight).unwrap().len(), plain.len());
 }
 
 #[cfg(not(debug_assertions))]
@@ -170,6 +173,10 @@ fn decodes_stored_fixed_dynamic_concatenated_headers_and_varied_levels() {
     let report = gzip::decompress_to_writer_with_progress(&concat, &mut output, DecodeOptions::default(), |progress| reports.push(progress)).unwrap();
     assert_eq!(output, expected);
     assert_eq!(report.members.len(), 2);
+    assert_eq!(
+        (report.members[0].first_block, report.members[1].first_block, report.members[0].block_count + report.members[1].block_count),
+        (0, report.members[0].block_count, report.blocks.len())
+    );
     assert_eq!(reports.last(), Some(&DecodeProgress { compressed_bytes: concat.len() as u64, decoded_bytes: expected.len() as u64 }));
     assert!(reports.windows(2).all(|pair| pair[0].compressed_bytes <= pair[1].compressed_bytes && pair[0].decoded_bytes <= pair[1].decoded_bytes));
 

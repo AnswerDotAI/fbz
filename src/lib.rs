@@ -28,15 +28,17 @@ pub mod zip;
 
 pub use bz2_encode::{EncodeReport as Bzip2EncodeReport, Encoder as Bzip2Encoder};
 pub use crc::{bz2_crc32, combine_stream_crc};
-#[cfg(feature = "index")]
-pub use decode::{Bzip2Layout, build_index, build_index_with_progress, decode_layout_with_progress, decode_to_writer, decode_to_writer_with_progress};
-pub use decode::{DEFAULT_MEMORY_LIMIT, DecodeOptions, DecodeProgress};
+pub use decode::{BlockIndex, Bzip2Report, StreamIndex, decode_bzip2_to_writer_with_progress};
+#[cfg(feature = "index")] pub use decode::{build_index, build_index_with_progress, decode_to_writer, decode_to_writer_with_progress};
 pub use decoder::{MAX_DECODED_BLOCK, MAX_ENCODED_BLOCK, decode_block};
 pub use encode::{EncodeFormat, EncodeOptions, EncodeProgress, EncodeReport, Encoder, compress, compress_to_writer, compress_to_writer_with_progress};
 pub use error::{DecodeError, Error, Result};
-#[cfg(feature = "index")] pub use index::{BlockIndex, Index, StreamIndex};
+#[cfg(feature = "index")] pub use index::Index;
 #[cfg(feature = "index")] pub use indexed::{DEFAULT_CACHE_LIMIT, IndexedReader};
 #[doc(hidden)] pub use output::{OutputSink, PipeReader, PipeWriter, WriterSink, output_pipe};
 pub use reader::Reader;
 pub use source::Source;
-pub use stream::{DecodeFormat, Format, decode_stream_to_sink_with_progress, decompress, decompress_to_writer, decompress_to_writer_with_progress};
+pub use stream::{
+    DEFAULT_MEMORY_LIMIT, DecodeFormat, DecodeOptions, DecodeProgress, Format, decode_stream_to_sink_with_progress, decompress, decompress_to_writer,
+    decompress_to_writer_with_progress,
+};

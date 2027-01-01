@@ -3,8 +3,8 @@ use std::{io::Read, thread};
 
 use crabz2::{Level, compress};
 use fbz::{
-    DecodeError, DecodeFormat, DecodeOptions, DecodeProgress, Error, MAX_DECODED_BLOCK, OutputSink, bz2_crc32, combine_stream_crc, decode_block, decompress,
-    decompress_to_writer_with_progress, output_pipe,
+    DecodeError, DecodeFormat, DecodeOptions, DecodeProgress, Error, MAX_DECODED_BLOCK, OutputSink, bz2_crc32, combine_stream_crc, decode_block,
+    decode_bzip2_to_writer_with_progress, decompress, decompress_to_writer_with_progress, output_pipe,
 };
 #[cfg(feature = "index")] use fbz::{Index, IndexedReader, Source, build_index, decode_to_writer};
 
@@ -41,9 +41,19 @@ fn decodes_multiblock_progress_concatenated_bounded_and_rejects_crc_corruption()
         let mut reports = Vec::new();
         decompress_to_writer_with_progress(&compressed, &mut output, options, |progress| reports.push(progress)).unwrap();
         assert_eq!(output, plain);
+        assert!(reports.len() >= 2 && reports[0].decoded_bytes > 0 && reports[0].decoded_bytes < plain.len() as u64);
         assert!(reports.windows(2).all(|pair| pair[0].compressed_bytes <= pair[1].compressed_bytes && pair[0].decoded_bytes <= pair[1].decoded_bytes));
         assert_eq!(reports.last(), Some(&DecodeProgress { compressed_bytes: compressed.len() as u64, decoded_bytes: plain.len() as u64 }));
     }
+
+    // Leading empty stream followed by a multi-block stream exercises Assembler pause/resume and Bzip2Report.
+    let mut leading_empty = compress(b"", Level::FASTEST);
+    leading_empty.extend_from_slice(&compressed);
+    let mut out = Vec::new();
+    let report = decode_bzip2_to_writer_with_progress(&leading_empty, &mut out, DecodeOptions { threads: 4, ..DecodeOptions::default() }, |_| {}).unwrap();
+    assert_eq!(out, plain);
+    assert_eq!((report.source_len, report.decoded_len, report.streams.len()), (leading_empty.len() as u64, plain.len() as u64, 2));
+    assert_eq!(report.streams[0].block_count, 0);
 
     let first = patterned(180_000);
     let second = patterned(70_000);
@@ -117,10 +127,25 @@ fn index_roundtrip_tamper_and_indexed_reader_seeking() {
     assert_eq!(actual, plain);
     assert!(matches!(IndexedReader::from_index(Source::from_bytes(b"short".to_vec()), reader.index().clone()), Err(Error::InvalidIndex(_))));
 
-    for corrupt in [true, false] {
+    // Internally inconsistent indexes are rejected fail-fast at `from_index`.
+    for mutate in [
+        (|idx: &mut Index| idx.blocks[0].decoded_len -= 1) as fn(&mut Index), |idx| idx.blocks[1].compressed_start_bit = idx.blocks[0].compressed_end_bit - 1,
+        |idx| idx.streams[0].compressed_header_byte = idx.source_len + 1, |idx| idx.blocks[0].stream = 99,
+    ] {
         let mut index = reader.index().clone();
-        if corrupt { index.blocks[0].expected_crc ^= 1; }
-        else { index.blocks[0].decoded_len -= 1; }
+        mutate(&mut index);
+        assert!(matches!(IndexedReader::from_index(Source::from_bytes(compressed.clone()), index), Err(Error::InvalidIndex(_))));
+    }
+
+    // Self-consistent indexes that disagree with the compressed block still fail on read.
+    for corrupt_crc in [true, false] {
+        let mut index = reader.index().clone();
+        if corrupt_crc { index.blocks[0].expected_crc ^= 1; } else {
+            index.blocks[0].decoded_len -= 1;
+            for block in &mut index.blocks[1..] { block.decoded_start -= 1; }
+            index.streams[0].decoded_len -= 1;
+            index.decoded_len -= 1;
+        }
         let mut bad = IndexedReader::from_index(Source::from_bytes(compressed.clone()), index).unwrap().with_cache_limit(0);
         assert_eq!(bad.read_to_end(&mut Vec::new()).unwrap_err().kind(), ErrorKind::InvalidData);
     }

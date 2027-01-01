@@ -47,8 +47,7 @@ pub struct DeflateReport {
 pub(crate) fn decompress_to_sink_with_progress(
     data: &[u8], output: &mut impl OutputSink, options: DecodeOptions, mut progress: impl FnMut(DecodeProgress)) -> Result<DeflateReport> {
     let options = options.validate()?;
-    let stream = DeflateStream { start_byte: 0, end_byte: data.len(), member: 0, decoded_base: 0 };
-    let report = decompress_stream(data, stream, output, options, &mut progress)?;
+    let report = decode_stream(data, output, options, &mut progress)?;
     if (report.compressed_end_bit as usize).div_ceil(8) != data.len() {
         return Err(invalid_bit(report.compressed_end_bit as usize, "trailing data after final DEFLATE block"));
     }
@@ -57,15 +56,17 @@ pub(crate) fn decompress_to_sink_with_progress(
     Ok(report)
 }
 
-struct MarkerOutput { marked: Vec<u16>, clean: Vec<u8>, clean_start: usize, limit: usize, clean_mode: bool, over_budget: bool }
+fn clean_output(clean: &[u8]) -> &[u8] { clean.get(WINDOW_SIZE..).unwrap_or(&[]) }
+
+struct MarkerOutput { marked: Vec<u16>, clean: Vec<u8>, over_budget: bool }
 
 impl MarkerOutput {
-    fn new(limit: usize) -> Self { Self { marked: Vec::new(), clean: Vec::new(), clean_start: 0, limit, clean_mode: false, over_budget: false } }
+    fn new() -> Self { Self { marked: Vec::new(), clean: Vec::new(), over_budget: false } }
 
-    fn len(&self) -> usize { self.marked.len() + self.clean.len().saturating_sub(self.clean_start) }
+    fn len(&self) -> usize { self.marked.len() + clean_output(&self.clean).len() }
 
     fn ensure_capacity(&mut self, additional: usize) -> Result<()> {
-        if additional > self.limit.saturating_sub(self.len()) {
+        if additional > PARALLEL_OUTPUT_LIMIT.saturating_sub(self.len()) {
             self.over_budget = true;
             return Err(invalid("parallel DEFLATE chunk exceeded its memory budget"));
         }
@@ -73,13 +74,11 @@ impl MarkerOutput {
     }
 
     fn try_clean(&mut self) {
-        if self.clean_mode || self.marked.len() < WINDOW_SIZE { return; }
+        if !self.clean.is_empty() || self.marked.len() < WINDOW_SIZE { return; }
         let suffix = &self.marked[self.marked.len() - WINDOW_SIZE..];
         if suffix.iter().any(|&symbol| symbol > u8::MAX as u16) { return; }
         self.clean = Vec::with_capacity(WINDOW_SIZE + 4 * PARALLEL_GRID);
         self.clean.extend(suffix.iter().map(|&symbol| symbol as u8));
-        self.clean_start = WINDOW_SIZE;
-        self.clean_mode = true;
     }
 }
 
@@ -88,28 +87,22 @@ impl DeflateOutput for MarkerOutput {
 
     fn emit(&mut self, byte: u8) -> Result<()> {
         self.ensure_capacity(1)?;
-        if self.clean_mode { self.clean.push(byte); }
+        if !self.clean.is_empty() { self.clean.push(byte); }
         else { self.marked.push(u16::from(byte)); }
         Ok(())
     }
 
     fn extend(&mut self, bytes: &[u8]) -> Result<()> {
         self.ensure_capacity(bytes.len())?;
-        if self.clean_mode { self.clean.extend_from_slice(bytes); }
+        if !self.clean.is_empty() { self.clean.extend_from_slice(bytes); }
         else { self.marked.extend(bytes.iter().map(|&byte| u16::from(byte))); }
         Ok(())
     }
 
     fn copy(&mut self, distance: usize, length: usize) -> Result<()> {
         self.ensure_capacity(length)?;
-        if self.clean_mode {
-            let available = self.clean.len().min(WINDOW_SIZE);
-            if distance == 0 || distance > available { return Err(invalid(format!("back-reference distance {distance} exceeds {available} available bytes"))); }
-            extend_match(&mut self.clean, distance, length);
-            return Ok(());
-        }
-
         if distance == 0 || distance > WINDOW_SIZE { return Err(invalid(format!("back-reference distance {distance} exceeds {WINDOW_SIZE} available bytes"))); }
+        if !self.clean.is_empty() { extend_match(&mut self.clean, distance, length); return Ok(()); }
         self.marked.reserve(length);
         let append_start = self.marked.len();
         let mut copied = 0;
@@ -124,47 +117,42 @@ impl DeflateOutput for MarkerOutput {
     }
 }
 
-struct Segment {
-    start_bit: usize, end_bit: usize, marked: Vec<u16>, clean: Vec<u8>, clean_start: usize, clean_crc: Hasher, blocks: Vec<Block>, final_block: bool
-}
+struct Segment { start_bit: usize, end_bit: usize, marked: Vec<u16>, clean: Vec<u8>, clean_crc: Hasher, blocks: Vec<Block>, final_block: bool }
 
 impl Segment {
-    fn clean_output(&self) -> &[u8] { &self.clean[self.clean_start..] }
-
     fn retained_bytes(&self) -> usize { self.marked.capacity() * size_of::<u16>() + self.clean.capacity() + self.blocks.capacity() * size_of::<Block>() }
 }
 
-enum SegmentError { Budget(Error), Invalid }
+enum SegmentStop { Budget, Invalid }
 
-fn decode_segment(data: &[u8], start_bit: usize, stop_bit: usize, output_limit: usize) -> std::result::Result<Segment, SegmentError> {
-    let mut bits = Bits::at(data, start_bit).map_err(|_| SegmentError::Invalid)?;
-    let mut emitter = MarkerOutput::new(output_limit);
+/// Shared boundary rule: speculative chunks start and split at non-final dynamic-Huffman block headers (`BFINAL=0, BTYPE=10`).
+const fn is_nonfinal_dynamic(bits3: u32) -> bool { bits3 == 0b100 }
+
+fn decode_segment(data: &[u8], start_bit: usize, stop_bit: usize) -> std::result::Result<Segment, SegmentStop> {
+    let mut bits = Bits::at(data, start_bit).map_err(|_| SegmentStop::Invalid)?;
+    let mut emitter = MarkerOutput::new();
     let mut blocks = Vec::new();
     let final_block = loop {
-        let block =
-            decode_block(&mut bits, &mut emitter).map_err(|error| if emitter.over_budget { SegmentError::Budget(error) } else { SegmentError::Invalid })?;
+        let block = decode_block(&mut bits, &mut emitter).map_err(|_| if emitter.over_budget { SegmentStop::Budget } else { SegmentStop::Invalid })?;
         emitter.try_clean();
-        let (final_block, stop) = (block.final_block, bits.position_bits() >= stop_bit && block.kind == BlockKind::DynamicHuffman);
+        let final_block = block.final_block;
         blocks.push(block);
-        if final_block || stop { break final_block; }
+        if final_block || (bits.position_bits() >= stop_bit && is_nonfinal_dynamic(bits.peek_up_to(3))) { break final_block; }
     };
     let mut clean_crc = Hasher::new();
-    clean_crc.update(&emitter.clean[emitter.clean_start..]);
-    Ok(Segment { start_bit, end_bit: bits.position_bits(), marked: emitter.marked, clean: emitter.clean, clean_start: emitter.clean_start, clean_crc, blocks,
-        final_block })
+    clean_crc.update(clean_output(&emitter.clean));
+    Ok(Segment { start_bit, end_bit: bits.position_bits(), marked: emitter.marked, clean: emitter.clean, clean_crc, blocks, final_block })
 }
 
 #[derive(Clone, Copy)]
-struct DeflateJob { search_start: usize, search_end: usize, stop_bit: usize, output_limit: usize }
+struct DeflateJob { search_start: usize, search_end: usize, stop_bit: usize }
 
-fn run_deflate_job(data: &[u8], job: &DeflateJob) -> Result<Segment> {
+fn run_deflate_job(data: &[u8], job: &DeflateJob) -> Option<Segment> {
     let mut search = job.search_start;
     loop {
-        let start = find_dynamic_boundary(data, search, job.search_end)
-            .ok_or_else(|| invalid_bit(job.search_start, "no decodable dynamic DEFLATE boundary found near the parallel grid point"))?;
-        match decode_segment(data, start, job.stop_bit, job.output_limit) {
-            Ok(segment) => return Ok(segment), Err(SegmentError::Budget(error)) => return Err(error),
-            Err(SegmentError::Invalid) => search = start.saturating_add(1)
+        let start = find_dynamic_boundary(data, search, job.search_end)?;
+        match decode_segment(data, start, job.stop_bit) {
+            Ok(segment) => return Some(segment), Err(SegmentStop::Budget) => return None, Err(SegmentStop::Invalid) => search = start.saturating_add(1)
         }
     }
 }
@@ -179,7 +167,7 @@ fn find_dynamic_boundary(data: &[u8], start_bit: usize, end_bit: usize) -> Optio
         let header_window = low | (high << 8);
         for bit_in_byte in 0..8 {
             let bit = byte_offset * 8 + bit_in_byte;
-            if bit < start_bit || bit.saturating_add(13) >= end || ((header_window >> bit_in_byte) & 0b111) != 0b100 { continue; }
+            if bit < start_bit || bit.saturating_add(13) >= end || !is_nonfinal_dynamic(u32::from((header_window >> bit_in_byte) & 0b111)) { continue; }
             let mut header = Bits::at(data, bit + 3).ok()?;
             let mut validation = header;
             if header.read(5).ok()? > 29 || header.read(5).ok()? > 29 || !valid_precode_shape(&header) { continue; }
@@ -190,10 +178,10 @@ fn find_dynamic_boundary(data: &[u8], start_bit: usize, end_bit: usize) -> Optio
 }
 
 fn valid_precode_shape(bits: &Bits<'_>) -> bool {
-    const PRECODE_BITS: u8 = 4 + 19 * 3;
-    let Some(bits) = bits.peek_u64(PRECODE_BITS) else { return false };
-    let count = 4 + (bits & 0b1111) as usize;
-    let lengths = bits >> 4;
+    let Some(hclen) = bits.peek_u64(4) else { return false };
+    let count = 4 + hclen as usize;
+    let Some(word) = bits.peek_u64(4 + count as u8 * 3) else { return false };
+    let lengths = word >> 4;
     let mut counts = [0_u8; 8];
     let mut used = 0_u8;
     for index in 0..count {
@@ -205,35 +193,32 @@ fn valid_precode_shape(bits: &Bits<'_>) -> bool {
     }
     if used == 0 { return false; }
     let mut remaining = 1_i16;
-    for count in counts.iter().skip(1) { remaining = remaining * 2 - i16::from(*count); if remaining < 0 { return false; } }
-    remaining == 0 || used == 1
+    for &c in &counts[1..] { remaining = remaining * 2 - i16::from(c); if remaining < 0 { return false; } }
+    remaining == 0
 }
 
 fn resolve_symbols(symbols: &[u16], predecessor: &[u8]) -> Result<Vec<u8>> {
-    let mut resolved = Vec::with_capacity(symbols.len());
     if predecessor.len() == WINDOW_SIZE && symbols.len() >= 128 * 1024 {
         let mut lookup = [0_u8; u16::MAX as usize + 1];
         for (value, byte) in lookup[..=u8::MAX as usize].iter_mut().enumerate() { *byte = value as u8; }
         lookup[WINDOW_SIZE..].copy_from_slice(predecessor);
-        for (target, &symbol) in resolved.spare_capacity_mut().iter_mut().zip(symbols) { target.write(lookup[symbol as usize]); }
-        // SAFETY: the loop initialized one distinct spare-capacity byte per input symbol.
-        unsafe { resolved.set_len(symbols.len()) };
-    } else {
-        let missing = WINDOW_SIZE.saturating_sub(predecessor.len());
-        for &symbol in symbols {
-            let byte = if symbol <= u8::MAX as u16 { symbol as u8 } else {
-                let index = symbol as usize - WINDOW_SIZE;
-                if index < missing { return Err(invalid("speculative marker references unavailable predecessor history")); }
-                predecessor[index - missing]
-            };
-            resolved.push(byte);
-        }
+        return Ok(symbols.iter().map(|&symbol| lookup[symbol as usize]).collect());
+    }
+    let mut resolved = Vec::with_capacity(symbols.len());
+    let missing = WINDOW_SIZE.saturating_sub(predecessor.len());
+    for &symbol in symbols {
+        let byte = if symbol <= u8::MAX as u16 { symbol as u8 } else {
+            let index = symbol as usize - WINDOW_SIZE;
+            if index < missing { return Err(invalid("speculative marker references unavailable predecessor history")); }
+            predecessor[index - missing]
+        };
+        resolved.push(byte);
     }
     Ok(resolved)
 }
 
 fn successor_window(segment: &Segment, predecessor: &[u8]) -> Result<Vec<u8>> {
-    let clean = segment.clean_output();
+    let clean = clean_output(&segment.clean);
     if clean.len() >= WINDOW_SIZE { return Ok(clean[clean.len() - WINDOW_SIZE..].to_vec()); }
     let marked_count = WINDOW_SIZE.saturating_sub(clean.len()).min(segment.marked.len());
     let marked = resolve_symbols(&segment.marked[segment.marked.len() - marked_count..], predecessor)?;
@@ -247,24 +232,20 @@ fn successor_window(segment: &Segment, predecessor: &[u8]) -> Result<Vec<u8>> {
 
 struct ResolveTask { segment: Segment, predecessor: Vec<u8> }
 
-struct ResolvedSegment { marked: Vec<u8>, clean: Vec<u8>, clean_start: usize, blocks: Vec<Block>, compressed_end_bit: usize, crc: Hasher }
+struct ResolvedSegment { marked: Vec<u8>, clean: Vec<u8>, blocks: Vec<Block>, compressed_end_bit: usize, crc: Hasher }
 
 fn resolve_segment(segment: Segment, predecessor: &[u8]) -> Result<ResolvedSegment> {
     let marked = resolve_symbols(&segment.marked, predecessor)?;
     let mut crc = Hasher::new();
     crc.update(&marked);
     crc.combine(&segment.clean_crc);
-    Ok(ResolvedSegment { marked, clean: segment.clean, clean_start: segment.clean_start, blocks: segment.blocks, compressed_end_bit: segment.end_bit, crc })
+    Ok(ResolvedSegment { marked, clean: segment.clean, blocks: segment.blocks, compressed_end_bit: segment.end_bit, crc })
 }
 
-struct SegmentCommitter<'a, W: ?Sized, P: ?Sized> {
-    member: u32, decoded_base: u64, decoded: u64, output: &'a mut W, crc: Hasher, blocks: Vec<Block>, progress: &'a mut P
-}
+struct SegmentCommitter<'a, W: ?Sized, P: ?Sized> { decoded: u64, output: &'a mut W, crc: Hasher, blocks: Vec<Block>, progress: &'a mut P }
 
 impl<'a, W: OutputSink + ?Sized, P: FnMut(DecodeProgress) + ?Sized> SegmentCommitter<'a, W, P> {
-    fn new(member: u32, decoded_base: u64, output: &'a mut W, progress: &'a mut P) -> Self {
-        Self { member, decoded_base, decoded: 0, output, crc: Hasher::new(), blocks: Vec::new(), progress }
-    }
+    fn new(output: &'a mut W, progress: &'a mut P) -> Self { Self { decoded: 0, output, crc: Hasher::new(), blocks: Vec::new(), progress } }
 
     fn into_report(self, source_len: u64, compressed_end_bit: u64, speculative_chunks: u64, fallback_chunks: u64) -> DeflateReport {
         DeflateReport { source_len, compressed_end_bit, decoded_len: self.decoded, crc: self.crc.finalize(), blocks: self.blocks, speculative_chunks,
@@ -272,31 +253,28 @@ impl<'a, W: OutputSink + ?Sized, P: FnMut(DecodeProgress) + ?Sized> SegmentCommi
     }
 
     fn commit(&mut self, segment: ResolvedSegment) -> Result<()> {
-        let ResolvedSegment { marked, clean, clean_start, mut blocks, compressed_end_bit, crc } = segment;
+        let ResolvedSegment { marked, clean, mut blocks, compressed_end_bit, crc } = segment;
+        let clean_start = if clean.is_empty() { 0 } else { WINDOW_SIZE };
         let decoded_len = marked.len() + clean.len() - clean_start;
         self.output.write_owned_from(marked, 0)?;
         self.output.write_owned_from(clean, clean_start)?;
         self.crc.combine(&crc);
-        for block in &mut blocks {
-            block.member = self.member;
-            block.decoded_start += self.decoded_base + self.decoded;
-        }
-        self.decoded = self.decoded.checked_add(decoded_len as u64).ok_or_else(|| invalid("decoded offset overflow"))?;
+        for block in &mut blocks { block.decoded_start += self.decoded; }
         self.blocks.append(&mut blocks);
-        (self.progress)(DecodeProgress { compressed_bytes: compressed_end_bit.div_ceil(8) as u64, decoded_bytes: self.decoded_base + self.decoded });
+        self.decoded = self.decoded.checked_add(decoded_len as u64).ok_or_else(|| invalid("decoded offset overflow"))?;
+        (self.progress)(DecodeProgress { compressed_bytes: compressed_end_bit.div_ceil(8) as u64, decoded_bytes: self.decoded });
         Ok(())
     }
 
     fn decode_streaming(&mut self, data: &[u8], start_bit: usize, stop_bit: Option<usize>, predecessor: &[u8]) -> Result<(usize, bool, Vec<u8>)> {
         let mut bits = Bits::at(data, start_bit)?;
-        let mut emitter = Emitter::with_history(self.output, self.decoded_base, self.decoded, predecessor);
+        let mut emitter = Emitter::with_history(self.output, self.decoded, predecessor);
         let final_block = loop {
-            let mut block = decode_block(&mut bits, &mut emitter)?;
-            block.member = self.member;
+            let block = decode_block(&mut bits, &mut emitter)?;
             (self.progress)(DecodeProgress { compressed_bytes: block.compressed_end_bit.div_ceil(8), decoded_bytes: emitter.total_decoded() });
-            let (final_block, stop) = (block.final_block, stop_bit.is_some_and(|s| bits.position_bits() >= s) && block.kind == BlockKind::DynamicHuffman);
+            let final_block = block.final_block;
             self.blocks.push(block);
-            if final_block || stop { break final_block; }
+            if final_block || (stop_bit.is_some_and(|s| bits.position_bits() >= s) && is_nonfinal_dynamic(bits.peek_up_to(3))) { break final_block; }
         };
         let (crc, decoded, window) = emitter.finish_window(!final_block)?;
         self.crc.combine(&crc);
@@ -305,22 +283,15 @@ impl<'a, W: OutputSink + ?Sized, P: FnMut(DecodeProgress) + ?Sized> SegmentCommi
     }
 }
 
-#[derive(Clone, Copy)]
-pub(crate) struct DeflateStream { pub(crate) start_byte: usize, pub(crate) end_byte: usize, pub(crate) member: u32, pub(crate) decoded_base: u64 }
-
-pub(crate) fn decompress_stream(
-    data: &[u8], stream: DeflateStream, output: &mut impl OutputSink, options: DecodeOptions, progress: &mut impl FnMut(DecodeProgress)
-) -> Result<DeflateReport> {
-    let DeflateStream { start_byte, end_byte, member, decoded_base } = stream;
-    let data = data.get(..end_byte).ok_or_else(|| invalid("DEFLATE end exceeds input"))?;
-    if start_byte > end_byte { return Err(invalid("DEFLATE start exceeds end")); }
-    let source_len = (end_byte - start_byte) as u64;
-    let threads = if end_byte - start_byte < MIN_PARALLEL_INPUT { 1 } else { options.resolved_threads() };
-    let mut committer = SegmentCommitter::new(member, decoded_base, output, progress);
-    let first_stop = (threads > 1).then(|| start_byte.saturating_add(PARALLEL_GRID).min(end_byte) * 8);
-    let (next_start, final_block, predecessor) = committer.decode_streaming(data, start_byte * 8, first_stop, &[])?;
+pub(crate) fn decode_stream(
+    data: &[u8], output: &mut impl OutputSink, options: DecodeOptions, progress: &mut impl FnMut(DecodeProgress)) -> Result<DeflateReport> {
+    let source_len = data.len() as u64;
+    let threads = if data.len() < MIN_PARALLEL_INPUT { 1 } else { options.resolved_threads() };
+    let mut committer = SegmentCommitter::new(output, progress);
+    let first_stop = (threads > 1).then(|| PARALLEL_GRID.min(data.len()) * 8);
+    let (next_start, final_block, predecessor) = committer.decode_streaming(data, 0, first_stop, &[])?;
     if final_block { return Ok(committer.into_report(source_len, next_start as u64, 0, 0)); }
-    if next_start >= end_byte * 8 { return Err(invalid_bit(next_start, "unexpected end of DEFLATE data")); }
+    if next_start >= data.len() * 8 { return Err(invalid_bit(next_start, "unexpected end of DEFLATE data")); }
     decompress_parallel_stream(data, source_len, threads, options.memory_limit, committer, next_start, predecessor)
 }
 
@@ -330,14 +301,14 @@ fn decompress_parallel_stream<W: OutputSink + ?Sized, P: FnMut(DecodeProgress) +
     let end_byte = data.len();
     let horizon = threads.saturating_add(2);
     let parallel_budget = memory_limit.min(PARALLEL_JOB_MEMORY.saturating_mul(horizon));
+    let max_inflight = (parallel_budget / PARALLEL_JOB_MEMORY).saturating_sub(1).min(threads - 1);
     let mut jobs = Vec::new();
     let mut grid = next_start / 8;
     while grid < end_byte {
         let key = jobs.len();
         let search_start = if key == 0 { next_start } else { grid * 8 };
         jobs.push(Job { key, reservation: PARALLEL_JOB_MEMORY, payload: DeflateJob { search_start,
-                search_end: grid.saturating_add(2 * PARALLEL_GRID).min(end_byte) * 8, stop_bit: grid.saturating_add(PARALLEL_GRID).min(end_byte) * 8,
-                output_limit: PARALLEL_OUTPUT_LIMIT } });
+                search_end: grid.saturating_add(2 * PARALLEL_GRID).min(end_byte) * 8, stop_bit: grid.saturating_add(PARALLEL_GRID).min(end_byte) * 8 } });
         grid = grid.saturating_add(PARALLEL_GRID);
     }
 
@@ -361,18 +332,16 @@ fn decompress_parallel_stream<W: OutputSink + ?Sized, P: FnMut(DecodeProgress) +
                 results.discard_before(key);
                 let estimated_stop = jobs[key].payload.stop_bit;
                 let (lease, speculative) = results.take_primary(key)?;
-                let accepted = matches!(&speculative, Ok(candidate) if candidate.start_bit == next_start);
-                if !accepted {
+                let Some(segment) = speculative.filter(|candidate| candidate.start_bit == next_start) else {
                     results.retire(lease);
                     fallback_chunks += 1;
                     drain_to(resolve_sequence, results, &mut committer)?;
                     (next_start, final_block, predecessor) = committer.decode_streaming(data, next_start, Some(estimated_stop), &predecessor)?;
                     key += 1;
                     continue;
-                }
+                };
 
                 speculative_chunks += 1;
-                let segment = speculative.unwrap();
                 next_start = segment.end_bit;
                 final_block = segment.final_block;
                 let next_window = successor_window(&segment, &predecessor)?;
@@ -380,7 +349,7 @@ fn decompress_parallel_stream<W: OutputSink + ?Sized, P: FnMut(DecodeProgress) +
                 predecessor = next_window;
                 resolve_sequence += 1;
                 key += 1;
-                drain_to(resolve_sequence.saturating_sub(threads - 1), results, &mut committer)?;
+                drain_to(resolve_sequence.saturating_sub(max_inflight), results, &mut committer)?;
             }
 
             drain_to(resolve_sequence, results, &mut committer)?;
@@ -395,7 +364,7 @@ fn decode_block(bits: &mut Bits<'_>, emitter: &mut impl DeflateOutput) -> Result
     let kind = match bits.read(2)? {
         0 => { decode_stored(bits, emitter)?; BlockKind::Stored }
         1 => {
-            let (literal, distance) = fixed_tables()?;
+            let (literal, distance) = fixed_tables();
             decode_huffman_block(bits, emitter, literal, distance)?;
             BlockKind::FixedHuffman
         }
@@ -479,17 +448,16 @@ fn append_lengths(lengths: &mut Vec<u8>, total: usize, value: u8, count: usize, 
     Ok(())
 }
 
-fn fixed_tables() -> Result<&'static (Huffman, Huffman)> {
+fn fixed_tables() -> &'static (Huffman, Huffman) {
     static TABLES: OnceLock<(Huffman, Huffman)> = OnceLock::new();
-    if let Some(tables) = TABLES.get() { return Ok(tables); }
-    let mut literal_lengths = [0_u8; 288];
-    literal_lengths[..144].fill(8);
-    literal_lengths[144..256].fill(9);
-    literal_lengths[256..280].fill(7);
-    literal_lengths[280..].fill(8);
-    let tables = (Huffman::new(&literal_lengths)?, Huffman::new(&[5; 32])?);
-    let _ = TABLES.set(tables);
-    Ok(TABLES.get().unwrap())
+    TABLES.get_or_init(|| {
+        let mut literal_lengths = [0_u8; 288];
+        literal_lengths[..144].fill(8);
+        literal_lengths[144..256].fill(9);
+        literal_lengths[256..280].fill(7);
+        literal_lengths[280..].fill(8);
+        (Huffman::new(&literal_lengths).unwrap(), Huffman::new(&[5; 32]).unwrap())
+    })
 }
 
 #[derive(Clone, Debug)]
@@ -618,15 +586,15 @@ trait DeflateOutput {
     fn copy(&mut self, distance: usize, length: usize) -> Result<()>;
 }
 
-struct Emitter<'a, W: ?Sized> { output: &'a mut W, buffer: Vec<u8>, history_len: usize, crc: Hasher, member_decoded: u64, decoded_base: u64 }
+struct Emitter<'a, W: ?Sized> { output: &'a mut W, buffer: Vec<u8>, history_len: usize, crc: Hasher, decoded: u64 }
 
 impl<'a, W: OutputSink + ?Sized> Emitter<'a, W> {
-    fn with_history(output: &'a mut W, decoded_base: u64, member_decoded: u64, history: &[u8]) -> Self {
+    fn with_history(output: &'a mut W, decoded: u64, history: &[u8]) -> Self {
         // A flush can overshoot its target by a stored block, which is at most 64 KiB.
         let mut buffer = Vec::with_capacity(HISTORY_COMPACT + 2 * OUTPUT_CHUNK);
         let keep = history.len().min(WINDOW_SIZE);
         buffer.extend_from_slice(&history[history.len() - keep..]);
-        Self { output, buffer, history_len: keep, crc: Hasher::new(), member_decoded, decoded_base }
+        Self { output, buffer, history_len: keep, crc: Hasher::new(), decoded }
     }
 
     fn flush_pending(&mut self) -> Result<()> {
@@ -648,23 +616,23 @@ impl<'a, W: OutputSink + ?Sized> Emitter<'a, W> {
     fn finish_window(mut self, keep_window: bool) -> Result<(Hasher, u64, Vec<u8>)> {
         self.flush_pending()?;
         let window = if keep_window { let keep = self.buffer.len().min(WINDOW_SIZE); self.buffer[self.buffer.len() - keep..].to_vec() } else { Vec::new() };
-        Ok((self.crc, self.member_decoded, window))
+        Ok((self.crc, self.decoded, window))
     }
 }
 
 impl<W: OutputSink + ?Sized> DeflateOutput for Emitter<'_, W> {
-    fn total_decoded(&self) -> u64 { self.decoded_base + self.member_decoded }
+    fn total_decoded(&self) -> u64 { self.decoded }
 
     fn emit(&mut self, byte: u8) -> Result<()> {
         self.buffer.push(byte);
-        self.member_decoded = self.member_decoded.checked_add(1).ok_or_else(|| invalid("decoded offset overflow"))?;
+        self.decoded = self.decoded.checked_add(1).ok_or_else(|| invalid("decoded offset overflow"))?;
         if self.buffer.len() - self.history_len >= OUTPUT_CHUNK { self.flush_pending()?; }
         Ok(())
     }
 
     fn extend(&mut self, bytes: &[u8]) -> Result<()> {
         self.buffer.extend_from_slice(bytes);
-        self.member_decoded = self.member_decoded.checked_add(bytes.len() as u64).ok_or_else(|| invalid("decoded offset overflow"))?;
+        self.decoded = self.decoded.checked_add(bytes.len() as u64).ok_or_else(|| invalid("decoded offset overflow"))?;
         if self.buffer.len() - self.history_len >= OUTPUT_CHUNK { self.flush_pending()?; }
         Ok(())
     }
@@ -673,7 +641,7 @@ impl<W: OutputSink + ?Sized> DeflateOutput for Emitter<'_, W> {
         let available = self.buffer.len().min(WINDOW_SIZE);
         if distance == 0 || distance > available { return Err(invalid(format!("back-reference distance {distance} exceeds {available} available bytes"))); }
         extend_match(&mut self.buffer, distance, length);
-        self.member_decoded = self.member_decoded.checked_add(length as u64).ok_or_else(|| invalid("decoded offset overflow"))?;
+        self.decoded = self.decoded.checked_add(length as u64).ok_or_else(|| invalid("decoded offset overflow"))?;
         if self.buffer.len() - self.history_len >= OUTPUT_CHUNK { self.flush_pending()?; }
         Ok(())
     }

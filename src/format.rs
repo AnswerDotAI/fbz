@@ -9,15 +9,18 @@ const WINDOW_MASK: u64 = (1_u64 << 56) - 1;
 const SCAN_CHUNK: usize = 1 << 20;
 const BLOCK_PREFIX: [u8; 256] = prefix_table(BLOCK_MAGIC);
 
-pub(crate) fn scan_with_pool(data: &[u8], pool: &ThreadPool, mut cancelled: impl FnMut() -> bool) -> Result<Vec<u64>> {
-    let chunks = data.len().div_ceil(SCAN_CHUNK);
+pub(crate) fn scan_with_pool(data: &[u8], start_byte: usize, pool: &ThreadPool, mut cancelled: impl FnMut() -> bool) -> Result<Vec<u64>> {
+    let chunks = data.len().saturating_sub(start_byte).div_ceil(SCAN_CHUNK);
     let mut blocks = Vec::new();
     let wave = pool.current_num_threads().max(1);
     for first in (0..chunks).step_by(wave) {
         check_cancelled(cancelled())?;
         let end = first.saturating_add(wave).min(chunks);
         let partial: Vec<_> = pool.install(|| {
-            (first..end).into_par_iter().map(|chunk| scan_block_markers(data, chunk * SCAN_CHUNK, ((chunk + 1) * SCAN_CHUNK).min(data.len()))).collect()
+            (first..end).into_par_iter().map(|chunk| {
+                let start = start_byte + chunk * SCAN_CHUNK;
+                scan_block_markers(data, start, start.saturating_add(SCAN_CHUNK).min(data.len()))
+            }).collect()
         });
         for mut chunk in partial { blocks.append(&mut chunk); }
     }

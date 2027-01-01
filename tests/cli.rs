@@ -656,6 +656,8 @@ fn list_json_describes_one_or_many_inputs() {
     assert!(single.status.success());
     let value: Value = serde_json::from_slice(&single.stdout).unwrap();
     assert_eq!(value["input"], first.to_str().unwrap());
+    assert_eq!(value["format"], "bzip2");
+    assert!(value.get("source_hash").is_none());
     assert_eq!(value["decoded_bytes"], 5);
     assert_eq!(value["streams"].as_array().unwrap().len(), 1);
     assert_eq!(value["blocks"].as_array().unwrap().len(), 1);
@@ -693,6 +695,8 @@ fn gzip_extension_selects_decoder_across_cli_modes() {
     assert_eq!(value["format"], "gzip");
     assert_eq!(value["decoded_bytes"], plain.len());
     assert_eq!(value["members"].as_array().unwrap().len(), 1);
+    assert_eq!(value["members"][0]["first_block"], 0);
+    assert_eq!(value["members"][0]["block_count"], value["blocks"].as_array().unwrap().len());
     assert!(!value["blocks"].as_array().unwrap().is_empty());
 
     let indexed = binary().args(["index", input.to_str().unwrap()]).output().unwrap();
